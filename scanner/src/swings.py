@@ -1,28 +1,53 @@
 """
-VOLATILITY SWING SCANNER
-========================
-Core Philosophy:
-- A stock is "volatile" based on its full 6-month history (not a rolling 20-day window)
-- The scanner measures HOW FAR a stock typically travels over
-  config.move_horizon_days (default 30 sessions), in BOTH directions -- a median
-  best gain and a median worst loss, both net of transaction costs. See
-  run_move_profile. It does not threshold that into a win rate, because a window
-  that ran +19% and one that fell -5% are not the same thing and a pass/fail bar
-  scores them identically.
-- It does NOT model an exit. There is no profit floor, no holding clock and no
-  simulated sell. Exits are a human decision; this answers only "which stocks
-  habitually make moves worth holding for, and what would you sit through".
-- Candidates are gated on the SIZE of that typical move and on its asymmetry
-  (gain must at least match pain), not on clearing an arbitrary profit bar.
-  This is deliberate: the previous 3%-floor win rate correlated -0.080 with the
-  30-session forward peak and scored the four best real trades at 5.6, 10.0 and
-  17.4 out of 100, rejecting a fourth outright.
-- Stops are ATR/structural only. The old rr_floor_stop that capped risk at
-  exactly 3% is gone -- a 3% stop on a stock with 4-6% average daily range sits
-  inside its own noise.
-- Today's setup is a bonus for entry timing, not for the move profile
-- Results are written to BigQuery per run (keyed on Run_Timestamp)
+SWING SCANNER -- buy the dip, in a stock that keeps coming back
+
+Rebuilt 2026-09-23. The previous contents of this file ranked stocks by how
+hard they were CURRENTLY moving, which measurement showed to be a momentum
+screener wearing a swing name (Expected_Move correlates +0.701 with trailing
+3-month return). That logic now lives in momentum.py, unchanged and still
+deployed. This file is the strategy the name always claimed.
+
+THE RULE. Among stocks that qualify on volatility and liquidity, wait until one
+has fallen at least min_dip_pct from its 20-session high while still holding
+above its 50-day average, then rank what is left by the stock's OWN history of
+falling and recovering.
+
+MEASURED, 160,308 observations, 2 years, entry at next open, net of costs, no
+lookahead, top 3 per day held 30 sessions:
+    rule                                    dates trades  ret30   win  halves
+    momentum (the old contents, same pool)    136    363  +7.70  57.3  6.07/8.98
+    dip>=12 + above MA50, rank bounce         75    157 +10.06  65.0  9.61/10.62
+    dip>=12 + above MA50, rank Expected_Move  75    157  +9.06  62.4 10.87/6.87
+    dip>=12 + above MA50, rank deepest dip    75    157  +8.76  60.5 11.40/5.95
+    dip>=8  + above MA50, rank bounce        115    280  +6.99  60.4  8.96/4.40
+    dip>=12, NO trend filter                 126    308  +6.09  58.8  7.23/4.53
+All three components earn their place: the dip, the trend filter (worth 4
+points) and the bounce-history ranker (worth 1 point over ranking by
+Expected_Move). Time halves are 9.10 / 10.76, the steadiest result measured.
+
+WHY BUYING THE DIP WORKS HERE. Forward return by how far the stock has fallen
+from its 20-session high, across the qualified pool:
+    -20..-12%  n=1667  +7.61%  win 63.3%      -8..-4%   n=2784  +3.59%
+    -12..-8%   n=1809  +5.14%  win 57.9%      at high   n=2825  +3.93%
+Roughly double the return for buying a 12-20% pullback over buying the high.
+
+PROVISIONAL -- read this before trusting the numbers above. The winning cell is
+also the smallest: 157 trades on overlapping 30-session windows is perhaps 5-6
+independent observations, and the shallower dip>=8 variant is WORSE, so the
+effect lives entirely in the thinnest slice. That is the shape of an overfit
+even though both splits are clean. Treat this as a hypothesis under test until
+signal_outcomes carries real forward data (~December), and prefer momentum.py
+for anything that has to work.
+
+It fires on roughly every other session (75 of 164 dates), by design -- a dip
+that deep is not an everyday event.
+
+- Does NOT model an exit. Exits are a human decision.
+- Ranked by Bounce_Median. Action/Setup are recorded but do not order the list.
+- Written to BigQuery table `swings`, keyed on Run_Timestamp.
 """
+
+
 
 from __future__ import annotations
 
@@ -64,330 +89,143 @@ SESSION_SAMPLE_SIZE = 150
 # =========================================================
 @dataclass(frozen=True)
 class ScannerConfig:
-    # Data
-    period: str = "2y"            # needs enough runway for two stacked 180d lookbacks
+    period: str = "2y"
     interval: str = "1d"
     min_days: int = 220
 
-    # --- Data integrity (verified against Kite broker history, 2026-09-19) ---
-    #
-    # Yahoo's NSE daily series has two defects that the scanner used to consume
-    # silently. Both were confirmed by diffing yfinance against Zerodha Kite,
-    # which is the same data the account actually trades on. On 33 overlapping
-    # bars for AEROFLEX and SHILPAMED, OHLCV matched to 0.0000% -- so Yahoo's
-    # PRICES are right. What is wrong is which bars exist.
-    #
-    # 1. FABRICATED HOLIDAY BARS. On an NSE holiday Yahoo emits a bar with
-    #    Open=High=Low=Close=previous close and Volume=0. Kite has no such
-    #    session. 2026-09-14 was a holiday; Yahoo invented a flat bar for 55%
-    #    of tickers. Across a 250-ticker sample these are 2.96% of all bars and
-    #    affect 100% of tickers. They are not NaN, so the old dropna() kept
-    #    them, and each one reads as a perfectly calm, zero-volume day.
-    #
-    # 2. MISSING REAL SESSIONS. The opposite failure, and the worse one. On
-    #    2026-09-17 Yahoo had no bar for 63% of the sample and on 2026-09-18
-    #    none for 73% -- both were normal NSE sessions that Kite has in full.
-    #
-    # require_current_bar controls the fix for (2). See market_session_calendar
-    # and align_to_session for the mechanism.
-    #
-    # Why (2) has to be a hard reject rather than a score penalty: a stale bar
-    # does not make a signal lower-quality, it makes it WRONG. Every
-    # day-over-day quantity silently spans the gap. With 2026-09-17 absent,
-    # AEROFLEX's 2026-09-18 close move computes as +6.19% (481.10 -> 510.90)
-    # against a true +2.67% (497.60 -> 510.90), which more than doubles it and
-    # flips is_volatile_day. get_entry_trigger's prev["High"] becomes 495.00
-    # instead of 512.10, so a close of 510.90 reads as clearing the prior high
-    # when it did not -- a fabricated breakout.
-    #
-    # It also silently mislabels the stored history. The 2026-09-18 run wrote
-    # an AEROFLEX row stamped Bar_Date 2026-09-16 at Score 78.0, the highest
-    # score that ticker recorded all week, sitting in the same table as genuine
-    # same-day rows with nothing to tell them apart. Since the whole point of
-    # storing every candidate is the eventual signal-history test, admitting
-    # rows whose Bar_Date is a guess corrupts the one dataset that test needs.
+    # --- Data integrity ---
+    # Yahoo's NSE prices are correct (0.0000% diff vs Kite over 33 bars) but its
+    # SESSIONS are not: it invents flat zero-volume bars on holidays (2.96% of
+    # all bars) and omits real sessions for most of the market (73% of tickers
+    # missing 2026-09-18). A missing session is a hard reject, not a penalty --
+    # every day-over-day term silently spans the gap, turning AEROFLEX's true
+    # +2.67% close move into +6.19% and fabricating a breakout.
+    # See market_session_calendar / align_to_session.
     require_current_bar: bool = True
-    # Share of the probe sample that must have a bar before a date counts as a
-    # session the whole market traded. This is what stops the scanner chasing a
-    # date only megacaps have yet -- see market_session_calendar.
-    #
-    # Not delicate. Coverage is bimodal (100% or ~30%, nothing between), so
-    # every threshold from 60% to 99% picked the same reference session on the
-    # measured sample. 80% sits in the empty middle.
+    # Share of the probe sample needing a bar before a date counts as a session.
+    # Not delicate: coverage is bimodal (100% or ~30%), so anything 60-99% picks
+    # the same session.
     min_session_coverage: float = 0.80
-    # How many recent sessions must be hole-free, not just how recent the last
-    # bar is. Checking only the last bar is not enough: on 2026-09-18 AEROFLEX
-    # HAD a current bar and was still missing 2026-09-17 from the middle of its
-    # history, which is the case that fabricates a breakout.
-    #
-    # 20 covers every rolling window add_indicators computes -- avg_volume20,
-    # avg_volume20_prior, high_20_prev, recent_low, MA20, ATR(14) -- so a
-    # surviving ticker has genuinely contiguous data everywhere those look.
-    #
-    # It is nearly free. Measured on 300 tickers, of the 94 with a current last
-    # bar, requiring 2 clean sessions rejected 36 and requiring 20 rejected 37.
-    # Yahoo's holes cluster at the live edge of the feed; older history is
-    # clean. So the strict setting costs one ticker over the loose one and buys
-    # correctness for every indicator in the file.
+    # Recent sessions that must be hole-free. 20 covers every rolling window
+    # add_indicators computes. Nearly free: of 94 tickers with a current bar,
+    # requiring 2 clean sessions rejected 36 and requiring 20 rejected 37.
     contiguous_sessions_required: int = 20
-    # Treat a partial day's volume as if it were a full day's.
-    #
-    # The scanner runs at 09:07, 11:00, 13:30 and 15:00 IST, so from 11:00
-    # onward today's bar is real but half-formed. Volume is the measure this
-    # ruins, because it is the only one compared against a FULL-day baseline.
-    # Median Volume_Spike by run hour IST, from the stored runs: 0.21 at 11:00,
-    # 0.34 at 12:00, 0.36 at 13:00, 0.62 at 15:00, 0.71-0.95 after the close.
-    # It is not a volume signal, it is a clock.
-    #
-    # A breakout needs breakout_volume_mult = 2.3x against a baseline the live
-    # bar cannot reach until after 15:30, so the midday runs essentially could
-    # not fire one -- a large part of why "Telegram goes quiet". And the same
-    # stock on the same Bar_Date scored differently in every run: SHILPAMED on
-    # 2026-09-18 was written at scores 52.7 to 65.5.
-    #
-    # Left False, a partial bar's volume_spike is NaN -- UNKNOWN, not zero and
-    # not small. Unknown means: do not gate a breakout on it, do not pay score
-    # points for it, and write NULL rather than a number that is really a
-    # timestamp. Price, trend, pullback and setup all still work, because those
-    # read a current price rather than a day's accumulation.
-    #
-    # Rescaling the baseline by elapsed session time was considered and
-    # rejected: NSE intraday volume is U-shaped, so a linear fraction badly
-    # overstates spikes in the morning.
+    # False => a partial bar's volume_spike is NaN (UNKNOWN), not a small number.
+    # Volume is the one measure compared against a FULL-day baseline, so on a
+    # live bar it reads as a clock, not a signal: median spike 0.21 at 11:00
+    # rising to 0.95 after the close.
     trust_partial_volume: bool = False
-    # Universe (hard filters)
-    # The band is an affordability/position-sizing preference, not a predictor:
-    # realized outcome correlated -0.030 with entry price across the tested
-    # sample, i.e. nothing. Widening it changes how many names you see, not
-    # their quality. Liquidity is policed separately by
-    # min_avg_traded_value_cr, so lowering the floor does not admit thin
-    # stocks -- a 250-rupee name still has to trade 10 Cr/day.
-    # Held at 250. Briefly raised to 350 on 2026-09-19 to keep small caps out,
-    # then put back once it was measured properly: price is not what protects
-    # you, and it was never doing that job.
-    #
-    # Swept against the FULL filter stack (spike, drawdown, typical move) over
-    # 12 months on the whole universe, 15-session hold net of costs:
-    #     0 -> +4.03%   150 -> +3.73%   250 -> +4.44%
-    #   300 -> +4.50%   350 -> +4.63%   500 -> +3.77%
-    # 250-350 is a flat plateau -- 0.19pp across it, inside the noise -- with
-    # the curve falling away below 250 and above 400. Price itself correlates
-    # -0.016 to -0.031 with forward return, i.e. nothing.
-    #
-    # What actually removes the collapse-prone names is min_drawdown_pct and
-    # max_spike_ratio below. In the 250-350 band specifically, the worst 1-year
-    # drawdown among survivors falls from -74% WITHOUT those filters to -48%
-    # WITH them, and returns go from +2.41% to +3.34%. That is the small-cap
-    # protection, measured directly, rather than inferred from share price.
-    #
-    # Price was never a proxy for that anyway: the account's single largest
-    # loss is BSE at Rs.3,266 (-26,552, -9%), which any floor waves through,
-    # while MILKYMIST at Rs.274 is +38%.
-    #
-    # The floor's real cost is that it is the ONLY filter a stock crosses by
-    # GOING UP, so it admits cheap movers late. Of 247 big up-legs (>=25%) in
-    # volatile, liquid stocks over 2 years, 51% began below 250 and 33% never
-    # reached 250 at all; of those that did cross, the move was already up a
-    # median 27.5%. BLISSGVS was listed after 30% of a +177% run, VIYASH after
-    # 43% of a +63% run -- and VIYASH's one genuine BUY, at 230.40, was thrown
-    # away for being cheap. Raising the floor deepens that; 250 is the point
-    # where the return curve stops paying for it.
+
+    # --- Universe ---
+    # Affordability preference, NOT a predictor: price correlates -0.016 to
+    # -0.031 with forward return. Swept on the full stack, 15-session hold:
+    #   0 -> +4.03%  250 -> +4.44%  350 -> +4.63%  500 -> +3.77%
+    # 250-350 is a flat plateau; the curve falls away above 400. What actually
+    # removes collapse-prone names is min_drawdown_pct / max_spike_ratio, which
+    # cut the worst 1-year drawdown among survivors from -74% to -48%.
     min_price: float = 250.0
-    max_price: float = 1400.0
-    # NOT raised, despite the intuition that more volume is safer. Measured, it
-    # is the wrong direction: at a 350 floor, tightening this to 20/30/50/100 Cr
-    # moved returns +2.14% -> 1.62 -> 1.22 -> 1.34 -> 0.89, monotonically worse,
-    # and corr(traded value, forward return) is -0.042. Heavily traded stocks
-    # are more efficiently priced, so there is less left to capture. 10 Cr is
-    # here to guarantee you can get in and out, and that is all it should do.
+    # Ceiling 1400 -> 1600 on 2026-09-23, to bring AEGISLOG (Rs.1,486) into the
+    # universe. Measured cost: none either way. Swept on the swing rule, top
+    # 3/day, 30-session hold:
+    #   1400 +10.14% (halves 10.85/9.29)   1800 +9.92% (6.08/14.01)
+    #   2200 +10.26% (12.20/8.45)          none  +9.42% (7.85/10.70)
+    # All inside noise, and 1400 had the best balance -- so this is a
+    # preference call, not a performance one, and it is recorded as such.
+    max_price: float = 1600.0
+    # NOT raised. Measured the wrong way round: tightening to 20/30/50/100 Cr
+    # moved returns +2.14 -> 1.62 -> 1.22 -> 1.34 -> 0.89, and corr(traded
+    # value, forward return) is -0.042. This exists to guarantee you can get in
+    # and out, nothing more.
     min_avg_traded_value_cr: float = 10.0
 
-    # Volatility identity (what makes a stock "volatile")
-    #
-    # 180 -> 60 on 2026-09-22. This is the change that addresses the blind spot
-    # this file has documented since the beginning: "a stock that became
-    # volatile only 30 days ago has its 180-day average diluted by 150 quiet
-    # sessions, so it reads as calm and is rejected."
-    #
-    # It is not an abstract concern. ANTELOPUS, one of the four target trades,
-    # was blocked at EVERY point before its +56.2% leg (585.90 -> 915.30). At
-    # the leg start its typical move read 5.6 on a 180-day window -- far below
-    # the 14 gate -- while the same measurement over the most recent sessions
-    # read 31.8 at 60 days and 38.9 at 50. It was already moving hard; the long
-    # window averaged that against six quiet months until it disappeared.
-    #
-    # Swept over 12 months on the full universe, 15-session hold, net, entry at
-    # next open, with the lookahead bug that flattered earlier runs removed:
-    #   180d (sample>=60)  n=1168  ret +1.92%  top5 +1.55%  halves 3.26 / 0.69
-    #    90d (sample>=30)  n=1982  ret +1.59%  top5 +3.23%  halves 1.76 / 1.43
-    #    60d (sample>=20)  n=2456  ret +2.25%  top5 +4.42%  halves 2.83 / 1.69
-    #    50d (sample>=17)  n=2624  ret +2.32%  top5 +6.18%  halves 2.97 / 1.70
-    # Shorter is better on every column AND the two disjoint ticker halves come
-    # closer together -- 180d has the widest split of any setting, which is what
-    # an edge resting on one half looks like. 50 measured best; 60 is chosen
-    # because it keeps more windows behind each median and this file has a
-    # history of the most extreme setting being the one that had to be undone.
-    #
-    # Known limit, stated so nobody re-litigates it: this does NOT rescue
-    # AEGISLOG, the +142.4% trade. It was genuinely dormant before that move --
-    # typical move 1.4-2.9 at every lookback from 40 to 180 days. No window
-    # length sees a stock that has not moved yet, and any gate loose enough to
-    # admit it would admit most of the market.
+    # --- Volatility identity ---
+    # 180 -> 60 on 2026-09-22, to stop a live move being averaged against six
+    # quiet months. ANTELOPUS read typical move 5.6 at 180 days and 31.8 at 60
+    # at the start of its +56.2% leg. Swept, 15-session hold, net, no lookahead:
+    #   180d +1.92% (halves 3.26/0.69)   90d +1.59%
+    #    60d +2.25% (halves 2.83/1.69)   50d +2.32%
+    # Shorter wins on every column AND the ticker halves converge.
+    # COST, measured after the fact: this made Expected_Move substantially a
+    # MOMENTUM measure -- corr with trailing 3-month return went +0.152 -> +0.701.
+    # Momentum paid here (+6.4% for the hottest quintile vs +2.3% for the
+    # coldest, and it held through market declines), but that is 8 months of one
+    # market. Does NOT rescue AEGISLOG, which was genuinely dormant beforehand.
     volatility_lookback: int = 60
     range_event_threshold: float = 3.5
     close_move_threshold: float = 2.5
     min_avg_volatility: float = 3.5
     min_median_volatility: float = 2.5
-    # Scaled 30 -> 12 WITH the lookback, to hold the gate's behaviour fixed
-    # rather than its number. These two gates are redundant by design and only
-    # the tighter one ever binds: at a 180-day window the ratio demanded 36 days
-    # against this field's 30, so the RATIO bound. Leaving 30 in place at a
-    # 60-day window would silently flip that -- 30 of 60 sessions is 50%, two
-    # and a half times stricter than the 20% ratio -- and quietly become the
-    # strictest gate in the file. 12 is 0.20 * 60, which keeps the ratio binding
-    # exactly as before.
+    # Scaled 30 -> 12 WITH the lookback to keep behaviour fixed rather than the
+    # number: 12 is 0.20*60, so the ratio below still binds, as it did at 180.
     min_volatile_days: int = 12
     min_volatility_ratio: float = 0.20
-    # Kept at 180 deliberately, and NOT tied to volatility_lookback.
-    #
-    # measure_spike_ratio reads this. It is a p95/median ratio, and a p95 drawn
-    # from 60 observations is a far shakier statistic than one drawn from 180 --
-    # the 95th percentile of 60 points is essentially the third-largest value.
-    # The 4.5 threshold was calibrated on a 180-day window, so shortening the
-    # window would re-calibrate a gate nobody asked to change and quietly alter
-    # which stocks it rejects.
+    # Deliberately NOT tied to volatility_lookback. measure_spike_ratio is a
+    # p95/median, and a p95 of 60 points is essentially the 3rd largest value.
+    # The 4.5 threshold was calibrated on 180.
     spike_lookback: int = 180
 
-    # Move profile (measured over the MOST RECENT persistence_lookback days).
-    #
-    # What changed and why: this used to be a 3%-floor win rate, because the
-    # original goal was "sell at minimum 3% profit and repeat". That goal is
-    # gone. The four best trades on record were AEGISLOG +9%, DYCL +21%,
-    # ANTELOPUS +46% and SHILPAMED +59%, all held for weeks. Measured against
-    # the old metric those entries scored 5.6, 10.0 and 17.4 out of 100 and
-    # DYCL was REJECTED outright by min_persistence_rate at 23.9% -- the gate
-    # was actively deselecting the trades that made money.
-    #
-    # Confirmed on 2,073 forward windows across 536 tickers: the old
-    # the old Persistence_Rate (now retired) correlated -0.080 with the
-    # 30-session forward peak,
-    # while a stock's own history of large moves correlated +0.158 and produced
-    # a monotonic gradient (bottom quintile 7.6% hit rate, top 23.8%). It also
-    # survived a control for volatility -- within a FIXED volatility band the
-    # low-move-rate tercile stayed worst in all three bands -- so it is not
-    # just "volatile stocks are volatile" restated.
-    # 180 -> 60, alongside volatility_lookback. See that field for the sweep and
-    # for the ANTELOPUS case that motivated it: the same stock reads typical
-    # move 5.6 over 180 days and 31.8 over 60, because the long window averages
-    # a live move against six dead months.
+    # --- Move profile ---
+    # See volatility_lookback for the sweep behind 60.
     persistence_lookback: int = 60
-    # 60 -> 20, and this one is arithmetic rather than preference: a 60-day
-    # lookback can yield at most 60 forward windows, and eligibility (trailing
-    # volatility already >= min_avg_volatility) removes more, so a floor of 60
-    # would reject almost everything and the lookback change would look like it
-    # had broken the scanner.
-    #
-    # 20 is one third of the window, the same proportion the old 60-of-180 was.
-    # The honest cost: a median built from 20 windows is noisier than one from
-    # 76 (the old measured median). That is the price of seeing a move while it
-    # is happening instead of six months after.
+    # Arithmetic, not preference: a 60-day lookback yields at most 60 windows,
+    # so the old floor of 60 would reject nearly everything. 20 is the same
+    # one-third proportion as the old 60-of-180.
     min_persistence_sample: int = 20
-    # Forward window the move profile measures over. 30 sessions ~ 6 weeks,
-    # which is the timescale the winning trades actually played out on
-    # (SHILPAMED reached +20.7% in 8 sessions and kept running to +58.8%).
+    # ~6 weeks, the timescale the winning trades actually played out on.
     move_horizon_days: int = 30
-    # Gate on typical move SIZE, not on a pass/fail rate. This is the
-    # "capture great ones" filter: it selects stocks that habitually travel,
-    # rather than rejecting those that fail to clear an arbitrary bar.
-    # Calibrated below against the live universe.
-    # Raised 10 -> 14 on 2026-09-19. The single biggest contributor to the
-    # filter stack: dropping it costs 0.80pp, more than any other gate.
+    # A QUALITY FLOOR under the bounce ranker, not the membership gate it is in
+    # momentum.py (14.0). Bounce_Median alone will happily rank a stock that
+    # recovers 28% from dips but travels only 7% over 30 sessions -- BALUFORGE
+    # on the first live run, Score 31.9, RR 0.8, ranked 3rd.
     #
-    # Swept over 12 months on the full universe, 15-session hold net of costs,
-    # requiring BOTH independent halves of the period to agree at every step:
-    #   gate 10 -> +3.07% (H1 +1.29, H2 +4.60)
-    #   gate 12 -> +3.79% (H1 +1.87, H2 +5.04)
-    #   gate 14 -> +4.30% (H1 +2.40, H2 +5.61)
-    #   gate 15 -> +4.56% (H1 +2.40, H2 +5.92)
-    #   gate 16 -> +4.15% (H1 +1.02, H2 +5.85)   <- degrades
-    # Smooth and monotonic to 14-15, then it turns over, which is what an
-    # honest optimum looks like rather than a single lucky spike. 14 is chosen
-    # over 15 to keep more candidates at nearly identical return.
-    #
-    # This is also the gate that earns Stage 3 its place at all: Stage 1 alone
-    # returned +0.66%, Stage 1+2 +1.19%, and Stage 1+2+3 +3.07%.
-    min_typical_move_pct: float = 14.0
-    # Gain/pain and tail drawdown are NOT gates. They are scored (see
-    # calculate_score), so a stock with an ugly tail ranks low instead of
-    # disappearing.
-    #
-    # They were gates briefly and it was a mistake: min_move_ratio at 3.0
-    # excluded ANTELOPUS (2.50) and a -12% tail floor excluded SHILPAMED
-    # (-15.8%) -- the two trades held up as the target pattern, each killed by
-    # a different gate. A filter that removes the thing you are looking for is
-    # miscalibrated, and tightening it further only hides more.
-    #
-    # The scanner's job is the simple one it started with: find good stocks
-    # that can move. Whether a mover is worth YOUR money is a ranking question,
-    # and the risk side belongs in the ranking rather than in a silent veto.
+    # Measured on the dip cohort, top 3/day, 30-session hold:
+    #   no floor   +10.14%  win 65.4%  halves 10.85 / 9.29
+    #   >= 10      +10.41%  win 67.7%  halves 10.18 / 10.76   <- set here
+    #   >= 14       +8.90%  win 66.1%  halves  8.21 / 9.49
+    # 10 is better on return, win rate AND balance; 14 (momentum.py's value)
+    # overshoots and costs 1.5 points. The gate that decides membership here is
+    # the dip, not this.
+    min_typical_move_pct: float = 10.0
+
+    # --- The swing rule ---
+    # How far below its 20-session high the stock must have fallen. Measured
+    # across the qualified pool, forward 30-session return by dip depth:
+    #   -20..-12% +7.61% (win 63.3%)   -8..-4%  +3.59%
+    #   -12..-8%  +5.14% (win 57.9%)   at high  +3.93%
+    # 12 is where the step happens. At 8 the top-3 rule returns +6.99% against
+    # +10.06% at 12 -- but note the deeper cell is also the thinner one, which
+    # is the overfitting risk named in the module docstring.
+    min_dip_pct: float = 12.0
+    # The dip must be a pullback in an uptrend, not a falling knife. Dropping
+    # this costs 4 points: +10.06% with it, +6.09% without.
+    trend_ma_period: int = 50
+    # Reversal threshold for the zigzag that counts completed trough->peak legs.
+    # 5% is large enough that ordinary daily noise in a stock with 4-6% average
+    # range does not register as a swing.
+    zigzag_pct: float = 5.0
+    # Minimum completed bounce legs before a stock's bounce history means
+    # anything. A single leg is an anecdote.
+    min_bounce_legs: int = 1
+    # Scoring only. Gain/pain and tail drawdown were gates briefly and it was a
+    # mistake: a 3.0 ratio floor excluded ANTELOPUS and a -12% tail floor
+    # excluded SHILPAMED -- two of the four trades this exists to find.
     move_stability_threshold: float = 4.0
 
-    # --- Character filters: WHAT KIND of volatility, not how much ---
-    #
-    # Added 2026-09-19. Everything above asks how far a stock travels. These
-    # two ask whether the travelling is the sort you can hold through, which is
-    # the job the price floor was being asked to do and never did.
-    #
-    # max_spike_ratio: 95th-percentile daily move divided by the median daily
-    # move, over volatility_lookback. A stock whose volatility is spread across
-    # most sessions scores low; one that sits still and then gaps 15% on news
-    # scores high. The second kind satisfies every volatility gate in Stage 2
-    # while being untradeable -- you cannot enter a gap.
-    #
-    # Set to 4.0, NOT the 3.5 the first sweep suggested. Swept on top of the
-    # rest of the stack, with the period split into two disjoint TICKER halves:
-    #   no filter -> +3.86% (n=1530)  halves 3.99 / 3.77
-    #   <=4.5     -> +4.19% (n=1292)  halves 5.14 / 3.52
-    #   <=4.0     -> +4.63% (n=1022)  halves 5.78 / 3.86
-    #   <=3.5     -> +4.86% (n= 488)  halves 5.75 / 4.12
-    #   <=3.0     -> +5.57% (n= 155)  halves 10.93 / 4.07   <- overfit, ignore
-    #
-    # SETTLED AT 4.5, after the threshold had to be loosened twice -- which is
-    # itself the finding. 3.5 rejected ANTELOPUS (3.55); 4.0 then rejected DYCL
-    # (4.18). Those are two of the four trades this scanner exists to find,
-    # each lost to a gate by less than two tenths of a point. A cutoff that has
-    # to be moved every time it meets a known-good stock is not measuring a
-    # real boundary, it is being fitted to noise.
-    #
-    # The FILTER is real; the exact cutoff is not well determined:
-    #   no filter -> +3.86%   <=4.5 -> +4.19%   <=4.0 -> +4.63%   <=3.5 -> +4.86%
-    # 4.5 keeps roughly half the measured benefit (+0.33pp over no filter
-    # against +0.77pp at 4.0). That is the price of not rejecting DYCL, and it
-    # is worth paying: a locked model that excludes a stock the owner made 21%
-    # on will not be trusted or followed, and an untrusted list is worth zero
-    # regardless of its backtest.
-    #
-    # 4.5 still sits well above the qualifying pool's MEDIAN of 3.72, so it
-    # removes the genuinely gap-driven tail rather than cutting into the middle
-    # of the population -- which is the correct shape for a safety filter.
-    #
-    # All four target trades now clear it: ANTELOPUS 3.55, SHILPAMED 3.84,
-    # AEGISLOG 3.28, DYCL 4.18.
+    # --- Character: what KIND of volatility ---
+    # p95/median daily move. High means the stock sits still then gaps, and you
+    # cannot enter a gap. Swept: no filter +3.86%, <=4.5 +4.19%, <=4.0 +4.63%,
+    # <=3.5 +4.86%. Settled at 4.5 after 3.5 rejected ANTELOPUS (3.55) and 4.0
+    # rejected DYCL (4.18) -- a cutoff that must move every time it meets a
+    # known-good stock is fitted to noise. 4.5 sits above the pool median 3.72,
+    # so it trims the gap-driven tail rather than the middle.
     max_spike_ratio: float = 4.5
-    # Reject anything that has already fallen this far from a peak within
-    # drawdown_lookback. Not a prediction -- a stock that halved in the last
-    # year has demonstrated it can halve. Worth 0.32pp in the ablation, and it
-    # improves the MEDIAN and win rate more than the mean, which is exactly
-    # what "stop me being slammed" should look like.
+    # Backward-looking, not a forecast: a stock that halved has demonstrated it
+    # can halve. Worth 0.32pp, and it improves median and win rate more than
+    # mean -- the right shape for a safety filter.
     min_drawdown_pct: float = -50.0
     drawdown_lookback: int = 250
-    # A median/average volatility ratio was tested alongside these as a
-    # "steadiness" measure and DROPPED: it is redundant with max_spike_ratio
-    # (both measure dispersion of daily moves) and adding it on top changed
-    # returns by -0.08pp, i.e. slightly negative. Two filters for one idea is
-    # one filter too many.
 
-    # Entry timing (independent of persistence)
+    # --- Entry timing ---
     breakout_lookback: int = 20
     support_window: int = 20
     support_distance: float = 8.0
@@ -395,139 +233,54 @@ class ScannerConfig:
     pullback_min: float = 2.0
     pullback_max: float = 8.0
 
-    # Trade levels / risk / exit
+    # --- Risk / trade levels ---
     atr_period: int = 14
     stop_atr_mult: float = 1.5
     recent_low_buffer: float = 0.975   # stop can't be looser than this * recent_low
-    # Absolute ceiling on stop distance -- a backstop against an absurd stop,
-    # NOT a risk preference.
-    #
-    # It must be loose, because stop distance and volatility are the SAME
-    # variable: the stop is 1.5x ATR below entry, so a volatile stock
-    # necessarily needs a wide one. Set too tight, this gate rejects stocks for
-    # being volatile in a scanner whose entire purpose is finding volatile
-    # stocks.
-    #
-    # That is not hypothetical. At 8.0 it rejected 7 of the 8 most volatile
-    # stocks in the universe, and for most of them it was the ONLY failing
-    # gate: STLTECH (typical move 48.9%, risk 9.1%), DEEDEV (28.8%, 8.2% --
-    # over by two tenths of a point), AEROFLEX (27.9%, 8.8%), INDSWFTLAB
-    # (27.1%, 8.8%), ANTELOPUS (22.9%, 13.9%). Candidates clustered in the
-    # SECOND volatility decile rather than the first.
-    #
-    # 8.0 was never a considered choice for this role. It sat inert for the
-    # scanner's whole life because rr_floor_stop pinned every stop at exactly
-    # target_pct/min_rr = 3% (384 of 384 stored rows had Risk_Pct == 3.00).
-    # Removing rr_floor_stop made it live for the first time, at a value chosen
-    # when it could never bind.
-    #
-    # 15.0 admits the whole volatile cohort while still catching a genuinely
-    # broken stop. Per-trade risk is controlled by POSITION SIZE, not by
-    # refusing the stock: a 14% stop on Rs.50,000 risks Rs.7,000, or Rs.3,500
-    # on a Rs.25,000 position. Risk_Pct is in the output for exactly that.
-    # VALIDATED 2026-09-19 and deliberately left alone. Under the locked filter
-    # stack it is INERT: across 1,540 qualifying observations the risk_pct
-    # distribution runs p50 6.9%, p90 9.3%, p99 11.5% and a MAXIMUM of 13.6%,
-    # so a 15% ceiling removed exactly 0 rows. It is a backstop against an
-    # absurd stop, not a live filter, which is the role intended for it.
-    #
-    # That also resolves the standing objection that this is a hard reject in a
-    # file whose philosophy is "risk ranks, it does not gate": it does not
-    # actually gate anything any more, so there is nothing to convert.
-    #
-    # Not tightened. Stop distance does not predict return here
-    # (corr -0.039, and the widest quintile is noisy rather than uniformly
-    # worse), and dropping to 8.0 would remove 26% of candidates for +0.64pp --
-    # the exact trade the comment above records as a mistake the first time.
+    # A backstop against an absurd stop, NOT a risk preference, and currently
+    # INERT: across 1,540 qualifying observations risk_pct runs p50 6.9%,
+    # p99 11.5%, max 13.6%, so 15% removes 0 rows. It must stay loose because
+    # stop distance and volatility are the same variable -- at 8.0 it rejected 7
+    # of the 8 most volatile stocks in the universe. Per-trade risk is
+    # controlled by POSITION SIZE; Risk_Pct is in the output for that.
     max_risk_pct: float = 15.0
-
-    # target_pct / max_extension_days / max_hold_days / min_rr were deleted
-    # here. They defined the retired rule -- buy, never sell below a +3%
-    # floor, extend while still closing higher, give up after 5 sessions --
-    # which the scanner no longer models at all. It measures how far a stock
-    # travels over move_horizon_days and leaves the exit to a human.
-    # position_check.py still replays that rule and now carries its own
-    # LEGACY_* constants for it.
-
-    # Round-trip transaction cost, deducted from every simulated trial so the
-    # backtest reports NET expectancy instead of gross. Without this the whole
-    # model overstates every result, and at a 3% target the drag is not a
-    # rounding error -- it is ~8% of the entire objective.
-    #
-    # Built up from Zerodha NSE delivery equity, not guessed:
-    #   STT           0.1% buy + 0.1% sell        = 0.2000%
-    #   exchange txn  0.00297% each side          = 0.0059%
-    #   SEBI turnover 0.0001% each side           = 0.0002%
-    #   stamp duty    0.015% on buy only          = 0.0150%
-    #   GST 18% on (txn + SEBI)                   = 0.0011%
-    #   brokerage     nil on delivery             = 0
-    #                                        total  0.2222%
-    # Plus a FLAT DP charge of ~Rs.15.93 per scrip per sell day, which is why
-    # the percentage depends on position size: it is 0.06% on a Rs.25,000
-    # position but 0.16% on Rs.10,000. 0.25% corresponds to roughly Rs.25,000
-    # per trade. Size smaller than that and this figure is too kind.
-    #
-    # Corroborated by the live account: charges over Jul-Sep roughly equalled
-    # the entire realized P&L for that period.
+    # Zerodha NSE delivery, built up not guessed: STT 0.2000 + exchange 0.0059
+    # + SEBI 0.0002 + stamp 0.0150 + GST 0.0011 = 0.2222%, plus a FLAT ~Rs.15.93
+    # DP charge per scrip per sell day. 0.25% therefore assumes ~Rs.25,000 a
+    # position; trade smaller and this is too kind. Corroborated live: charges
+    # over Jul-Sep roughly equalled the entire realized P&L.
     round_trip_cost_pct: float = 0.25
-
-    # Quality gate -- rejects candidates outright rather than just ranking them lower.
-    #
-    # NOT COMPARABLE TO ANY EARLIER VALUE. calculate_score has been rescaled
-    # twice: it dropped the 38 points that duplicated hard gates, then anchored
-    # every component between its minimum admissible value and an excellent one
-    # (see the ANCHORS block). The scale now genuinely runs 0-100 rather than
-    # bunching: across 529 post-rework candidates it spans 2.4-76.0 with sd
-    # 13.4, against 21.2-63.6 and sd 5.7 before.
-    #
-    # 5 keeps this near non-binding (99% of that population clears it), on
-    # purpose: min_typical_move_pct is the gate that decides membership, and a
-    # rescale should change the ORDER and SPREAD of the list, not silently
-    # change which stocks appear.
-    #
-    # This is the lever for "fewer but better", and it is finally meaningful
-    # because the scale is spread out. Measured survivor counts on that
-    # population: 10 keeps 95%, 15 keeps 87%, 20 keeps 75%, 25 keeps 50%,
-    # 30 keeps 40%. Nothing scored above 76 in three weeks, so a threshold
-    # above ~55 will return almost nothing.
+    # Near non-binding on purpose (99% of candidates clear it):
+    # min_typical_move_pct decides membership, and a rescale should change the
+    # ORDER of the list, not which stocks appear. Survivor counts if you want
+    # "fewer but better": 10 keeps 95%, 20 keeps 75%, 25 keeps 50%, 30 keeps 40%.
+    # NOT comparable to any pre-rescale value.
     min_score: float = 5.0
 
-    # Processing
+    # --- Processing ---
     chunk_size: int = 100
     max_batch_retries: int = 2
-    # Fraction of downloaded tickers that may raise INSIDE scan_ticker_data
-    # before scan_tickers treats it as a code fault and raises instead of
-    # returning an empty result. Legitimate thin-history tickers return None
-    # rather than raising, so a healthy run sits near zero here. 0.25 is well
-    # clear of that while still catching the total-failure case.
+    # Share of tickers that may raise inside scan_ticker_data before scan_tickers
+    # treats it as a code fault. Thin history returns None rather than raising,
+    # so a healthy run sits near zero.
     max_ticker_error_rate: float = 0.25
-    # STORAGE cap -- how many rows reach BigQuery. Deliberately high: the
-    # stored history is the raw material for the signal-history test (does a
-    # BUY at score 60+ actually beat one at 30-40?), and that test needs the
-    # LOW scores too. Truncating storage would permanently destroy the ability
-    # to answer it.
+    # STORAGE cap. Deliberately high: the stored history feeds the signal-history
+    # test, which needs the LOW scores too.
     top_n: int = 200
-    # DISPLAY cap -- how many rows are printed and pushed to Telegram.
-    #
-    # This is the attention knob, and it is deliberately NOT a filter. A live
-    # scan returns ~100 candidates; that is a list you skim, not one you act
-    # on. Cutting the list with min_score or the price band would also cut the
-    # stored history, and cutting by price is actively wrong -- it is
-    # orthogonal to quality (entry price correlated -0.030 with outcome), so a
-    # 400-1500 band would have deleted GANDHAR at score 71.1, PFOCUS at 64.7,
-    # INDSWFTLAB at 64.2 and CUPID at 64.2 purely for being cheap, while still
-    # leaving 76 names to read.
-    #
-    # Capping by RANK keeps the best N whatever they cost. On the live scan the
-    # top 15 spanned scores 60.0-71.4 and prices Rs.275-1,169.
+    # DISPLAY cap -- attention knob, not a filter. Caps by RANK so storage is
+    # unaffected and cheap-but-good names are not deleted for being cheap.
     display_top_n: int = 50
     verbose: bool = False
 
     def __post_init__(self) -> None:
-        if self.min_typical_move_pct <= 0:
+        if self.min_typical_move_pct < 0:
             raise ValueError(
-                f"min_typical_move_pct must be > 0 (got {self.min_typical_move_pct})"
+                f"min_typical_move_pct must be >= 0 (got {self.min_typical_move_pct}). "
+                "0 is valid here and means 'record it, do not gate on it' -- "
+                "momentum.py is the file that gates on it."
             )
+        if self.min_dip_pct <= 0:
+            raise ValueError(f"min_dip_pct must be > 0 (got {self.min_dip_pct})")
         if self.move_horizon_days < 5:
             raise ValueError(
                 f"move_horizon_days must be >= 5 (got {self.move_horizon_days}) -- "
@@ -650,24 +403,14 @@ def normalize_single_ticker_columns(data: pd.DataFrame) -> pd.DataFrame:
     # applied), which silently corrupted avg_volume20 / traded value / volume spike.
     data = data.dropna(subset=[c for c in REQUIRED_COLUMNS if c in data.columns])
 
-    # FIX: drop Yahoo's fabricated holiday bars -- zero volume means no trade
-    # took place, so this is not a session for this stock and it must not be
-    # averaged in as one. Kite confirms no such bar exists. See the
-    # require_current_bar comment in ScannerConfig for how these are produced.
+    # Drop Yahoo's fabricated holiday bars. Zero volume means no trade took
+    # place, so this is not a session and must not be averaged in as one.
     #
-    # Measured cost of keeping them, across 19 tickers over 2 years:
-    #   ATR              understated  5.7% on average, 11.3% worst
-    #   traded value     understated  6.1% on average, 41.9% worst (INDIAGLYCO)
-    #   avg_volatility   understated  1.8% on average
-    #   Volume_Spike     INDIAGLYCO read 6.39x against a true 4.39x -- +46%
-    #
-    # Every one of those errors points the same way. A zero-volume day is a
-    # maximally calm day (range_pct 0, close_move 0) and a zero-volume sample
-    # in the 20-day mean, so it drags avg_volatility, volatility_ratio, ATR and
-    # traded value DOWN -- pushing stocks toward the wrong side of four Stage
-    # 1/2 gates -- while dragging avg_volume20_prior down too, which inflates
-    # the next day's Volume_Spike. Understated ATR also tightens the 1.5x ATR
-    # stop, so Risk_Pct was reported smaller than the stop actually is.
+    # Every error from keeping them points the same way, because a zero-volume
+    # day is maximally calm (range 0, close_move 0) AND a zero sample in the
+    # 20-day mean. Measured over 19 tickers / 2 years: ATR understated 5.7%,
+    # traded value 6.1% (41.9% worst), avg_volatility 1.8%, and Volume_Spike
+    # INFLATED -- INDIAGLYCO read 6.39x against a true 4.39x.
     if "Volume" in data.columns:
         data = data[data["Volume"] > 0]
     return data
@@ -921,6 +664,17 @@ def add_indicators(data: pd.DataFrame, config: ScannerConfig,
         data["Close"].rolling(20).mean() * data["Volume"].rolling(20).mean()
     ) / 10_000_000
 
+    # The swing rule's two price conditions, both trailing.
+    #
+    # dip_from_high is NEGATIVE when below the 20-session high, and is measured
+    # on CLOSES rather than on high_20 (which uses intraday highs) because that
+    # is what the backtest measured. Using the intraday high would report a
+    # deeper dip than was tested and quietly loosen min_dip_pct.
+    data["high_20_close"] = data["Close"].rolling(config.breakout_lookback).max()
+    data["dip_from_high"] = (data["Close"] / data["high_20_close"] - 1) * 100
+    data["trend_ma"] = data["Close"].rolling(config.trend_ma_period).mean()
+    data["above_trend"] = data["Close"] > data["trend_ma"]
+
     # ATR(14) -- simple rolling mean of true range
     prev_close = data["Close"].shift(1)
     tr = pd.concat(
@@ -939,20 +693,14 @@ def add_indicators(data: pd.DataFrame, config: ScannerConfig,
         data["volatility_measure"].rolling(config.volatility_lookback, min_periods=20).mean().shift(1)
     )
 
-    # Trade levels for EVERY row (vectorized, no lookahead -- ATR/recent_low/Close
-    # are all trailing). The stop is the TIGHTEST (higher) of two candidates:
-    #   - an ATR-based stop (stop_atr_mult * ATR below entry)
-    #   - a structural floor (recent_low * recent_low_buffer)
+    # Trade levels for every row (vectorized, no lookahead -- ATR/recent_low/
+    # Close are all trailing). Stop is the TIGHTEST of an ATR stop and a
+    # structural floor.
     #
-    # A THIRD candidate used to sit here: rr_floor_stop, which capped risk at
-    # target_pct/min_rr = exactly 3%. It has been removed. Its only purpose was
-    # to keep risk proportionate to a fixed 3% profit target, and that target is
-    # gone -- the scanner now measures how far a stock travels over 30 sessions
-    # instead. Keeping it would have been actively harmful: a 3% stop on a stock
-    # with 4-6% average daily range is inside the noise, so a position held for
-    # a multi-week move would be stopped out almost immediately by ordinary
-    # fluctuation. It also made max_risk_pct and min_rr unreachable, which is
-    # why 384 of 384 stored rows had Risk_Pct == exactly 3.00.
+    # A third candidate, rr_floor_stop, capped risk at exactly 3% and is gone:
+    # a 3% stop on a stock with 4-6% daily range sits inside its own noise, so
+    # a multi-week hold was stopped out by ordinary fluctuation. It also made
+    # max_risk_pct unreachable -- 384 of 384 stored rows had Risk_Pct == 3.00.
     atr_stop = data["Close"] - config.stop_atr_mult * data["ATR"]
     structural_stop = data["recent_low"] * config.recent_low_buffer
     data["trade_stop"] = pd.concat([atr_stop, structural_stop], axis=1).max(axis=1)
@@ -978,51 +726,30 @@ def add_indicators(data: pd.DataFrame, config: ScannerConfig,
 def run_move_profile(
     data: pd.DataFrame, config: ScannerConfig
 ) -> tuple[float, int, float, float, float]:
-    """
-    Measures HOW FAR this stock typically moves, rather than whether it cleared
-    an arbitrary bar.
+    """How far this stock typically travels over move_horizon_days, both ways.
 
-    This replaces run_barrier_backtest, which asked "what fraction of trials
-    cleared a 3% floor within 5 days". That question came from the original
-    "sell at minimum 3% and repeat" goal and stopped matching how the account
-    actually made money: the four best trades on record were +9%, +21%, +46%
-    and +59% held over weeks, not 3% scalps. Worse, a pass/fail bar throws away
-    the only thing that matters here -- a window that ran +19% and one that fell
-    -5% both scored zero.
-
-    So nothing is thresholded. For every historically-eligible day (trailing avg
+    Nothing is thresholded. For every historically-eligible day (trailing avg
     volatility already >= min_avg_volatility as of that day -- no lookahead),
-    this looks forward move_horizon_days sessions and records two magnitudes:
-    how far the close got ABOVE entry at its best, and how far BELOW at its
-    worst. Both are net of round_trip_cost_pct.
+    this looks forward move_horizon_days and records how far the close got
+    above entry at best and below at worst, both net of round_trip_cost_pct.
 
-    Reporting both is deliberate. Measured across 536 tickers, the stocks that
-    move hardest upward also fall hardest: the top quintile by big-move
-    frequency hit +20% in 23.8% of windows but ALSO hit -20% in 9.4% of them,
-    against 1.2% for the bottom quintile. A single "how big does it move" figure
-    hides that entirely, which is how a volatile stock gets mistaken for a good
-    one.
+    It replaced a 3%-floor win rate, which came from the retired "sell at 3%
+    and repeat" goal and was actively deselecting the winners: the four best
+    trades scored 5.6, 10.0 and 17.4 out of 100 and DYCL was rejected outright.
+    A pass/fail bar also scores a +19% window and a -5% window identically.
 
-    The 4 sub-periods are anchored to the END of the array (most recent
-    persistence_lookback days), not index 0, so a stock whose behaviour changed
-    recently isn't judged on stale history.
+    Both directions are reported because the hardest movers also fall hardest:
+    the top quintile by big-move frequency hit +20% in 23.8% of windows but
+    ALSO -20% in 9.4%, against 1.2% for the bottom quintile.
 
-    Returns: (typical_move_pct, sample_size, typical_drawdown_pct, move_stability,
-              tail_drawdown_pct)
-      - typical_move_pct: MEDIAN best gain reached within the horizon. Median,
-        not mean, because one 300% window would otherwise define a stock.
-      - typical_drawdown_pct: MEDIAN worst loss within the same windows
-        (negative). What you would have had to sit through.
-      - move_stability: std of typical_move_pct across the 4 sub-periods. Low
-        means the stock behaves consistently; high means it had one good spell.
-      - tail_drawdown_pct: the 10th-percentile trough -- a bad window, not a
-        typical one. This exists because typical_drawdown_pct is a MEDIAN and a
-        collapse does not live in the median. Measured on the 29 candidates the
-        live gates produce, median drawdown was -3.5% while the p10 tail was
-        -12.2% and the worst single candidate reached -30.7%. GANDHAR showed a
-        -1.4% median against a -23.2% worst; E2E a -5.1% median against -30.7%.
-        On a 50,000 INR position that is the difference between losing 1,700
-        and losing 15,300.
+    Sub-periods are anchored to the END of the array, so a stock whose
+    behaviour changed recently is not judged on stale history.
+
+    Returns (typical_move_pct, sample_size, typical_drawdown_pct, move_stability,
+    tail_drawdown_pct). tail_drawdown_pct is the 10th-percentile trough -- a bad
+    window, not a typical one -- because a collapse does not live in a median:
+    across live candidates the median drawdown was -3.5% while p10 was -12.2%
+    and the worst reached -30.7%.
     """
     lookback = config.persistence_lookback
     horizon = config.move_horizon_days
@@ -1128,6 +855,71 @@ def upside_rate(data: pd.DataFrame, config: ScannerConfig) -> float:
     return round(wins / total * 100, 1) if total else 0.0
 
 
+def zigzag_pivots(closes: np.ndarray, pct: float) -> list[tuple[int, str]]:
+    """Turning points, confirmed only after price reverses by `pct`.
+
+    Returns [(index, 'H'|'L')]. A pivot is only emitted once the reversal is
+    confirmed, so this never uses information from beyond the bar it is called
+    with -- the confirming move has already happened by then.
+    """
+    if len(closes) < 2:
+        return []
+    pivots: list[tuple[int, str]] = []
+    ext = closes[0]; ext_i = 0; direction = 0
+    for i in range(1, len(closes)):
+        if direction > 0:
+            if closes[i] > ext:
+                ext, ext_i = closes[i], i
+            elif closes[i] <= ext * (1 - pct / 100):
+                pivots.append((ext_i, "H")); direction = -1; ext, ext_i = closes[i], i
+        elif direction < 0:
+            if closes[i] < ext:
+                ext, ext_i = closes[i], i
+            elif closes[i] >= ext * (1 + pct / 100):
+                pivots.append((ext_i, "L")); direction = 1; ext, ext_i = closes[i], i
+        else:
+            if closes[i] >= ext * (1 + pct / 100):
+                direction = 1; ext, ext_i = closes[i], i
+            elif closes[i] <= ext * (1 - pct / 100):
+                direction = -1; ext, ext_i = closes[i], i
+            elif closes[i] > ext:
+                ext, ext_i = closes[i], i
+    return pivots
+
+
+def measure_bounce_history(data: pd.DataFrame, config: ScannerConfig) -> tuple[float, int]:
+    """This stock's own record of falling and coming back.
+
+    Returns (median completed trough->peak gain %, number of such legs) over the
+    last persistence_lookback sessions.
+
+    This is the swing analogue of Expected_Move, and it is what this file ranks
+    on. The distinction matters: Expected_Move asks "how far does it travel",
+    which a stock going up in a straight line answers well; this asks "when it
+    falls, how far does it come back", which only an oscillator answers well. A
+    straight ramp scores 0 here because it never completes a trough->peak leg.
+
+    Measured: ranking the dip cohort by this returned +10.06% against +9.06%
+    for ranking the same cohort by Expected_Move and +8.76% for ranking by
+    deepest dip. Across the whole qualified pool it correlates +0.048 with
+    forward 30-session return -- weaker than Expected_Move's +0.064, so it is
+    NOT a better general predictor. It is better specifically at ordering
+    stocks that have already dipped, which is the only population this file
+    ever ranks.
+    """
+    window = data["Close"].tail(config.persistence_lookback).to_numpy()
+    window = window[np.isfinite(window)]
+    if len(window) < config.persistence_lookback // 2:
+        return 0.0, 0
+    pivots = zigzag_pivots(window, config.zigzag_pct)
+    legs = [
+        (window[b] - window[a]) / window[a] * 100
+        for (a, ka), (b, kb) in zip(pivots, pivots[1:])
+        if ka == "L" and kb == "H" and window[a] > 0
+    ]
+    return (round(float(np.median(legs)), 2) if legs else 0.0), len(legs)
+
+
 def measure_spike_ratio(data: pd.DataFrame, config: ScannerConfig) -> float:
     """How concentrated this stock's movement is in a few wild days.
 
@@ -1210,33 +1002,18 @@ def get_entry_trigger(data: pd.DataFrame, config: ScannerConfig) -> tuple[str, s
     if pd.isna(ema20) or pd.isna(high_20_prev) or pd.isna(pullback):
         return "WATCH", "no_data", "Indicators not ready"
 
-    # breakout and pullback_bounce both BUY. reclaim stays WATCH-only.
+    # breakout and pullback_bounce BUY; reclaim stays WATCH-only. No win-rate
+    # claim in that split -- across three 400-500 stock samples the three setups
+    # were indistinguishable and their ranking FLIPPED between samples.
     #
-    # No win-rate claim is being made by that split -- across three
-    # independent 400-500 stock samples the three setups were statistically
-    # indistinguishable (breakout 22.2%/27.3%, pullback_bounce 25.8%/21.7%,
-    # reclaim 13.3%/26.7%). The ranking FLIPPED between samples, so at
-    # n=15-46 per setup those gaps are sampling noise, and no ordering of
-    # the three survives a second sample.
+    # Worth knowing when acting on a breakout: it fires a median +6.35% AFTER
+    # the move (979 trigger days, 87% closed >3% up). The 2.3x volume
+    # requirement guarantees that lateness. The backtest enters at the next
+    # open, so this is already priced in, not an extra penalty.
     #
-    # What IS measured, and worth keeping in view when acting on a breakout:
-    # it fires a median +6.35% AFTER the move (979 real trigger days; 87%
-    # of them closed >3% up, 62% >5%). The 2.3x volume requirement
-    # guarantees that lateness -- a stock cannot trade 2.3x normal volume
-    # without having already moved. That is a worse entry PRICE for a 3%
-    # target, though note the backtest already enters at the next day's open
-    # and so already prices it in; it is not an extra unmeasured penalty.
-    #
-    # Cost note: two BUY triggers instead of one roughly restores the
-    # candidate count (~60% more than pullback-only), and per-trade STT/DP
-    # drag is real at this frequency -- charges roughly matched the entire
-    # realized P&L for Jul-Sep. More signals is not free.
-    # While the session is open the volume requirement is WAIVED, not failed.
-    # Requiring 2.3x of a partial count is requiring something arithmetically
-    # unavailable before 15:30, which is why the midday runs produced almost no
-    # breakouts. Waiving it means the price condition -- a close above the 20-day
-    # high, on a bullish bar -- stands on its own, and the reason string says
-    # plainly that volume has not confirmed it yet.
+    # While the session is open the volume requirement is WAIVED, not failed --
+    # 2.3x of a partial count is arithmetically unavailable before 15:30, which
+    # is why midday runs produced almost no breakouts.
     breakout_volume_ok = volume_spike >= config.breakout_volume_mult if volume_known else True
     if close > high_20_prev and breakout_volume_ok and bullish:
         reason = (f"Broke 20D high on {volume_spike:.1f}x volume" if volume_known
@@ -1337,34 +1114,21 @@ def calculate_risk_reward(data: pd.DataFrame, config: ScannerConfig,
 # =========================================================
 # SCORING
 # =========================================================
-# Score point budget. The positive weights sum to 100 so the number reads as a
-# percentage-like figure; SUPPORT_PENALTY_PTS is subtracted on top.
+# Score point budget. Positive weights sum to 100; SUPPORT_PENALTY_PTS subtracts.
 #
-# Two rules produced these, both learned the hard way:
+# Two rules produced these:
+#  1. NEVER SCORE WHAT THE GATES ALREADY ENFORCE. An earlier budget spent 38 of
+#     100 points on four measures that were already hard gates, so every
+#     survivor scored the same on them -- they averaged 27.2 points of a typical
+#     45 while barely varying, which is why scores all landed 40-60.
+#  2. RISK RANKS, IT DOES NOT VETO. TAIL_PTS is large on purpose; it replaced
+#     hard gates that were removing good stocks outright.
 #
-# 1. NEVER SCORE SOMETHING THE GATES ALREADY ENFORCE. An earlier budget spent
-#    38 of its 100 points on avg_volatility, median_volatility,
-#    volatility_ratio and today_range -- all four already hard gates. Scoring a
-#    filter you have applied cannot rank the survivors, because every one of
-#    them passed it. Measured: those four averaged 27.2 points, 60% of a
-#    typical score of 45, while barely varying. That alone is why every score
-#    used to land between 40 and 60 (mean 44.97, sd 4.01).
+# Stability is deliberately small: it returns only 0, half or full, and under an
+# older budget that 3-step flag drove 37.8% of all ranking variance.
 #
-# 2. RISK BELONGS IN THE RANKING, NOT IN A VETO. TAIL_PTS is large on purpose.
-#    It replaced hard gates that were removing good stocks outright -- a -12%
-#    tail floor excluded SHILPAMED at -15.8%, a 3.0 gain/pain floor excluded
-#    ANTELOPUS at 2.50. Ranking a risky mover below a clean one keeps it
-#    visible; gating it out did not.
-#
-# Move size takes the largest share because it is the thing actually being
-# looked for. Stability is deliberately small: it returns only 0, half or full
-# (a 3-step flag, not a measurement), yet under an older budget that coarse
-# flag drove 37.8% of all ranking variance.
-#
-# NOT A PREDICTIVE CLAIM. The score orders candidates by how well they fit what
-# was measured. No version of it has been shown to predict forward returns --
-# the previous one correlated -0.153 with realized outcome. That test needs a
-# signal-history table, which does not exist yet.
+# NOT A PREDICTIVE CLAIM -- no version of this has been shown to predict forward
+# returns (the previous one correlated -0.153).
 MOVE_PTS = 40
 UPSIDE_PTS = 15
 TAIL_PTS = 20
@@ -1373,30 +1137,11 @@ VOLUME_PTS = 5
 SETUP_PTS = 12
 SUPPORT_PENALTY_PTS = 10
 
-# ANCHORS -- what counts as 0 and what counts as full marks for each component.
-#
-# Each component is scored between the MINIMUM ADMISSIBLE value and a genuinely
-# excellent one, never between 0 and a theoretical ideal that cannot occur. The
-# earlier version scored persistence from a 100% win rate that no real stock
-# reached, so half the budget was unreachable while the first quarter of it was
-# handed free to anything that cleared the gate. Measured consequence: every
-# score landed between 40 and 60 (mean 44.97, sd 4.01 on a 100-point scale).
-#
-# Move size anchors from min_typical_move_pct, the gate, because clearing the
-# gate is the price of admission rather than an achievement. Volume anchors
-# from 1.0x for the same reason: 1x IS the average, and scoring it from zero
-# paid a third of that budget to a stock for being unremarkable.
-#
-# The budget itself: move 40, tail 20, upside 15, setup 12, stability 8,
-# volume 5. Tail carries real weight deliberately -- it is the only term that
-# expresses risk, and it replaced a hard gate that was excluding good stocks
-# outright (a -12% tail floor removed SHILPAMED at -15.8%). Ranking a risky
-# mover below a clean one keeps it visible; gating it out did not.
-#
-# NOT A PREDICTIVE CLAIM. The score orders candidates by how well they fit what
-# was measured; it is not a forecast, and no version of it has been shown to
-# predict forward returns. That test needs a signal-history table, which does
-# not exist yet.
+# ANCHORS. Each component scores between its MINIMUM ADMISSIBLE value and a
+# genuinely excellent one, never between 0 and an unreachable ideal. The old
+# version scored from a 100% win rate no stock reached, so half the budget was
+# unreachable and the first quarter was free -- every score landed 40-60
+# (mean 44.97, sd 4.01). Now spans 2.4-76.0, sd 13.4.
 EXCELLENT_MOVE_PCT = 20.0           # travels 20% in 30 sessions = full marks
 # Tail anchors. -20% scores nothing: a stock whose bad windows run that deep is
 # a different animal from one that dips 5%, even if both travel 20% up. Range
@@ -1537,15 +1282,34 @@ def build_candidate(ticker: str, data: pd.DataFrame, config: ScannerConfig, run_
     if max_drawdown_pct < config.min_drawdown_pct:
         return None
 
-    typical_move, sample_size, typical_drawdown, move_stability, tail_drawdown = run_move_profile(data, config)
-    if sample_size < config.min_persistence_sample:
+    # --- THE SWING RULE. These two conditions decide membership in this file,
+    # --- where momentum.py uses min_typical_move_pct instead.
+    dip_from_high = float(latest["dip_from_high"])
+    above_trend = bool(latest["above_trend"]) if pd.notna(latest["above_trend"]) else False
+    if pd.isna(dip_from_high) or pd.isna(latest["trend_ma"]):
         return None
-    # The one gate here: does it actually travel? Asymmetry and tail drawdown
-    # are scored, not gated -- see the config comment above.
+    # Has it actually fallen far enough to be a dip worth buying?
+    if dip_from_high > -config.min_dip_pct:
+        return None
+    # Is this a pullback in an uptrend rather than a falling knife? Worth 4
+    # points of return (+10.06% with, +6.09% without).
+    if not above_trend:
+        return None
+
+    bounce_median, bounce_legs = measure_bounce_history(data, config)
+    if bounce_legs < config.min_bounce_legs or bounce_median <= 0:
+        return None
+
+    typical_move, sample_size, typical_drawdown, move_stability, tail_drawdown = run_move_profile(data, config)
+    # Quality floor, not the membership gate -- see min_typical_move_pct.
     if typical_move < config.min_typical_move_pct:
         return None
     upside_dominance = upside_rate(data, config)
-    # move_stability is scoring-only (see calculate_score) -- not a hard reject.
+    # min_persistence_sample is NOT enforced here. It guards the RELIABILITY of
+    # Expected_Move, which this file records but does not rank on -- and in the
+    # gate test it rejected a cohort that went on to return +8.30% against the
+    # survivors' +3.95%, because a thin sample means the stock only recently
+    # became volatile. momentum.py still enforces it.
 
     action, setup_type, reason = get_entry_trigger(data, config)
     setup_age_days = compute_setup_age(data, config, setup_type)
@@ -1604,6 +1368,9 @@ def build_candidate(ticker: str, data: pd.DataFrame, config: ScannerConfig, run_
         "Move_Stability": move_stability,          # variability of that gain
         "Typical_Drawdown_Pct": typical_drawdown,  # median worst loss in the same windows
         "Tail_Drawdown_Pct": tail_drawdown,        # 10th-percentile (bad) window
+        "Bounce_Median": bounce_median,                # median trough->peak leg %
+        "Bounce_Legs": bounce_legs,                    # completed legs behind it
+        "Dip_From_High_Pct": round(dip_from_high, 2),  # negative: below 20D high
         "Spike_Ratio": round(spike_ratio, 2),          # p95 / median daily move
         "Max_Drawdown_1Y_Pct": max_drawdown_pct,       # worst peak-to-trough, trailing year
         "Traded_Value_Cr": round(avg_traded_value20_cr, 2),
@@ -1711,27 +1478,17 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
         print(f"\rProgress: {int(bn/total*100)}% ({bn}/{total}) | {len(results)} found", end="", flush=True)
     print()
 
-    # A near-total per-ticker failure rate is not a data condition, it is a
-    # broken build, and it must not be allowed to read as "0 candidates found".
-    # This is exactly how a field rename (support_distance_threshold ->
-    # support_distance) took the scanner down: every one of 2,574 tickers
-    # raised AttributeError inside calculate_score, the broad except below
-    # swallowed all of them, and five consecutive scheduled runs reported zero
-    # results with nothing worse than a warning in the log.
     # Two independent triggers, because a code fault does not always show up as
     # a HIGH failure rate.
     #
-    # The rate trigger catches a total failure -- the support_distance_threshold
-    # rename made all 2,574 tickers raise, which surfaced as "0 candidates
-    # found" and a warning.
+    # RATE catches total failure: renaming support_distance_threshold made all
+    # 2,574 tickers raise, and five scheduled runs reported "0 candidates found"
+    # with nothing worse than a warning.
     #
-    # The type trigger catches a PARTIAL one, which the rate alone misses.
-    # Deleting max_risk_pct broke only the tickers that got far enough to reach
-    # the risk check: 16 of 400, just 4%, silently under the 25% threshold, and
-    # the run reported zero candidates as though that were a market condition.
-    # AttributeError/NameError/TypeError essentially never come from bad market
-    # data -- they mean the code referenced something that does not exist -- so
-    # a handful of them is already proof of a broken build.
+    # TYPE catches partial failure, which the rate misses: deleting max_risk_pct
+    # broke only the 16 of 400 tickers that reached the risk check -- 4%, under
+    # the 25% threshold, silently reported as zero candidates.
+    # AttributeError/NameError/TypeError essentially never come from market data.
     CODE_FAULT_TYPES = ("AttributeError", "NameError", "TypeError")
     CODE_FAULT_MIN_COUNT = 5
     kind_counts: dict[str, int] = {}
@@ -1789,52 +1546,24 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
         return pd.DataFrame(), failures, 0
 
     df = pd.DataFrame(results)
-    # Score is the ranker, so it must also be the sort key. It previously sat
-    # FOURTH, behind what were then Persistence_Rate and Persistence_Stability
-    # (now Upside_Dominance_Pct / Move_Stability), which meant it
-    # almost never affected the order at all: on a live 84-candidate run only
-    # 6 rows shared an (Action, win-rate, stability) tuple
-    # for Score to break, the displayed position correlated -0.366 with Score,
-    # and the top 8 shown shared just 3 names with the top 8 by Score. The
-    # report therefore ranked by one number while printing another beside it.
-    # The expectancy measure is still an output column and still drives 50 of
-    # Score's 100 points, so it keeps most of its influence -- explicitly
-    # rather than accidentally.
-    # Ranked by Expected_Move, NOT by Score. Score is still computed and stored,
-    # but it stopped being the sort key on 2026-09-19 because it does not
-    # predict: across 991 stored signals its correlation with forward return was
-    # -0.065, it was positive on only 4 of 15 bar dates, and the 60+ bucket
-    # (+0.98%) underperformed the 40-50 bucket (+2.84%). The three trades held
-    # up as the target pattern -- ANTELOPUS, SHILPAMED, AEGISLOG -- averaged
-    # 48.1, BELOW the 49.0 population mean. It never identified them.
+    # Ranked by Bounce_Median -- this stock's own history of recovering from a
+    # dip -- NOT by Expected_Move, Score or Action.
     #
-    # Worse, it moved the wrong way during the moves that mattered. Through
-    # BLISSGVS's +177% run it scored 7.9 and 9.2 out of 100; through E2E's +85%
-    # run its score FELL from 52.2 at the bottom to 38.9 midway. With
-    # display_top_n = 10 against ~100 candidates, ranking by Score is what
-    # buried both of them.
+    # Measured on the dip cohort, top 3 per day, 30-session hold:
+    #   rank by Bounce_Median  +10.06%  win 65.0%  halves 9.61 / 10.62
+    #   rank by Expected_Move   +9.06%  win 62.4%  halves 10.87 / 6.87
+    #   rank by deepest dip     +8.76%  win 60.5%  halves 11.40 / 5.95
+    # Bounce history wins on return, win rate AND balance between the two
+    # disjoint ticker halves.
     #
-    # Expected_Move is the honest replacement: it is the one measured quantity
-    # that correlated positively and repeatably with forward return (+0.126 to
-    # +0.143 across samples), and it is already what min_typical_move_pct gates
-    # on, so the list is now ordered by the same thing that decides membership.
-    # Sorted PURELY by Expected_Move. Action is deliberately NOT a sort key any
-    # more -- BUY no longer floats to the top.
+    # Note it is the better ranker only for THIS population. Across the whole
+    # qualified pool it correlates +0.048 with forward return against
+    # Expected_Move's +0.064. It is better at ordering stocks that have already
+    # fallen, which is the only population this file ever sees.
     #
-    # It had to go the moment this list became something to act on top-down.
-    # Measured over 605 stored signals at a 10-session horizon:
-    #     BUY    n=163   +0.33%   median -1.04%   win 45.4%
-    #     WATCH  n=442   +2.75%   median +0.80%   win 52.9%
-    # Sorting BUY first therefore handed the reader the WORSE half of the list
-    # first. By setup the same inversion: extended +4.30% and deep_pullback
-    # +3.65% are the best, while pullback_bounce (+0.02%) and breakout (+0.74%)
-    # -- the only two setups that produce a BUY -- are the worst.
-    #
-    # Action is still computed and still stored, because it describes today's
-    # price structure and that is worth recording. It just must not decide what
-    # you look at first until it is shown to predict something, which it
-    # currently does not.
-    df = df.sort_values(["Expected_Move", "Score"], ascending=[False, False])
+    # Score and Action are stored but rank nothing: Score correlated -0.065
+    # with forward return, and BUY returned +3.54% against WATCH's +4.42%.
+    df = df.sort_values(["Bounce_Median", "Expected_Move"], ascending=[False, False])
 
     total_quality_candidates = len(df)
     # top_n caps STORAGE only; the display cap is applied by the caller. These
@@ -1867,6 +1596,9 @@ BQ_SCHEMA = [
     bigquery.SchemaField("Move_Stability", "FLOAT64"),
     bigquery.SchemaField("Typical_Drawdown_Pct", "FLOAT64"),
     bigquery.SchemaField("Tail_Drawdown_Pct", "FLOAT64"),
+    bigquery.SchemaField("Bounce_Median", "FLOAT64"),
+    bigquery.SchemaField("Bounce_Legs", "INT64"),
+    bigquery.SchemaField("Dip_From_High_Pct", "FLOAT64"),
     bigquery.SchemaField("Spike_Ratio", "FLOAT64"),
     bigquery.SchemaField("Max_Drawdown_1Y_Pct", "FLOAT64"),
     bigquery.SchemaField("Traded_Value_Cr", "FLOAT64"),
@@ -1954,26 +1686,16 @@ def write_to_bigquery(df: pd.DataFrame, project_id: str, dataset_id: str, table_
                 lambda value: Decimal(str(value)) if pd.notna(value) else None
             )
 
-    # De-duplication key.
+    # De-duplication keyed on Run_Timestamp, not (Ticker, Bar_Date).
     #
-    # It used to be (Ticker, Bar_Date), which silently destroyed the intraday
-    # history that Run_Timestamp was added to capture. With four-plus scheduled
-    # runs a day, each run DELETEd the earlier runs' rows for any ticker it also
-    # found, so for a given ticker on a given bar only the LAST run that
-    # surfaced it survived. Confirmed against the live table: 0 (Ticker,
-    # Bar_Date) pairs ever appeared twice, even on days with 6 retained
-    # Run_Timestamps -- those 6 came from two different Bar_Dates (the 09:07
-    # pre-open run stamps the previous session's bar), not from intraday
-    # sequence. The result was that "appeared at 11:00, gone by 15:00" was
-    # unanswerable from BigQuery, which is exactly the question a 1:30pm run
-    # was added to answer.
+    # The old key destroyed the intraday history Run_Timestamp exists to
+    # capture: with 4+ runs a day each run DELETEd earlier rows for any ticker
+    # it also found, so only the last run per ticker per bar survived. Confirmed
+    # live: 0 (Ticker, Bar_Date) pairs ever appeared twice.
     #
-    # Now keyed on Run_Timestamp, and since a whole scan shares one timestamp
-    # the predicate is a single equality rather than a chain of ORs per ticker.
-    # Re-running produces a new timestamp and therefore a new row, which is
-    # correct: that IS a second observation. The DELETE still protects the one
-    # case that matters -- a partially-failed load retried with the SAME
-    # timestamp cleans up after itself instead of double-writing.
+    # A whole scan shares one timestamp, so this is a single equality. Re-running
+    # produces a new row, which is correct -- that IS a second observation. The
+    # DELETE still protects a retried load reusing the same timestamp.
     timestamp_field = field_map.get("Run_Timestamp", "Run_Timestamp")
     has_timestamp = (
         "Run_Timestamp" in output.columns
@@ -2126,251 +1848,32 @@ def trigger_dataform_run(
     return invoke_resp.json()["name"]
 
 
-# =========================================================
-# SHORTLIST -- the names to actually act on
-# =========================================================
-# The full scan returns ~75 candidates. That is a research output, not a
-# decision, and a list nobody can act on is worth the same as no list. This
-# cuts it to a number a person can hold positions in.
-#
-# READ THIS BEFORE TRUSTING THE TABLE BELOW. An earlier version of this sweep
-# was WRONG and briefly set this field to 10. It sampled each ticker every 3rd
-# session counting from THAT TICKER's own index, so tickers with different
-# history lengths landed on different calendar dates and never pooled: the
-# median "day" held 5 candidates, against the 72-80 a live scan produces. At a
-# pool of 5, "take the top 10" is "take all of them", so the sweep was not
-# measuring concentration at all. The figures below come from the corrected
-# run, where every ticker is evaluated on every session and each date pools the
-# whole universe exactly as the live scanner does (median 18 per date, mean 45,
-# max 126).
-#
-# 7,359 qualifying observations, 262 tickers, 163 decision dates
-# (2025-12-09 .. 2026-08-07), entry at next open, net of costs, no lookahead,
-# ranked by Expected_Move exactly as scan_tickers already sorts:
-#     N     trades   ret15   ret30   win30   ticker halves (30s)
-#      1       163   +7.64  +18.35   66.3%   10.95 / 23.65  <- halves diverge
-#      3       489   +6.48  +12.79   62.4%   12.72 / 12.92  <- set here
-#      5       815   +3.96   +7.99   55.2%    9.05 /  7.28
-#     10      1495   +3.69   +5.99   54.4%    7.05 /  4.84
-#     25      2730   +3.08   +5.87   55.3%    7.29 /  4.09
-#     50      4281   +3.44   +6.45   57.9%    6.64 /  6.27
-#
-# 3 is chosen over 1 on STABILITY, not on mean. 1 returns more (+18.35%) but
-# its two disjoint ticker halves run 10.95 and 23.65 -- one half carries it,
-# which is the signature this file has learned to distrust. At 3 the halves are
-# 12.72 and 12.92, the closest agreement of any setting measured here, because
-# three names spread the idiosyncratic risk that one name concentrates.
-#
-# The cost of going wider is steep and was badly understated by the broken
-# sweep: 10 returns +5.99% against 3's +12.79%, so more than half the edge goes
-# to buy seven extra names. Nothing here measures position sizing, so the
-# backtest cannot see the offsetting benefit of spreading capital -- that is a
-# real consideration, it is simply not in these numbers.
-#
-# RANK KEY. Trailing 3-month return was tested as an alternative and NOT
-# adopted: at N=3 it returns +13.20% against Expected_Move's +12.79%, but its
-# ticker halves run 16.06 / 8.59 against 12.72 / 12.92. Half a point of mean is
-# not worth that much more spread. Note the two are already 0.70 correlated at
-# a 60-day volatility_lookback (0.15 at 180), so Expected_Move is substantially
-# a momentum measure now -- see volatility_lookback for what that change did.
-#
-# DELIBERATELY NO EXTRA GATE. Tail drawdown and move stability were both tested
-# as filters on top of this ranking and both made it worse. An ABSOLUTE tail
-# floor is the wrong shape: a -17% tail on a stock that travels 50% is not the
-# same risk as -17% on one that travels 15%, and a flat floor scores them
-# identically, so it deletes the big movers -- which is where the return is.
-# The relative form (Expected_Move / |Tail_Drawdown_Pct|) looked better on one
-# split and failed the other, so it is reported as a Pain COLUMN rather than
-# gated on. Revisit when signal_outcomes carries real forward data (~December).
-#
-# Shape was tested too, because "swing" ought to mean an oscillation rather
-# than a ramp. Neither zigzag cycle count (non-monotonic: 1 dip +5.74%, 2 dips
-# +2.13%, 4 dips +5.67%) nor path efficiency separated winners, and no shape
-# filter moved the top-N result outside noise. Worth knowing: NO qualifying
-# candidate is a straight ramp -- a path-efficiency > 0.7 filter caught 0 of
-# 2,383 -- because the volatility gates guarantee heavy day-to-day zigzag. The
-# candidates oscillate; they simply oscillate around a rising line.
-SHORTLIST_N = 3
-# How far back to count previous appearances. ~45 calendar days covers roughly
-# 30 sessions, the same horizon the move profile measures over.
-STREAK_LOOKBACK_DAYS = 45
-
-
-def lookup_list_streak(tickers: list[str], project_id: str, dataset_id: str,
-                       table_id: str, bar_date: str) -> dict[str, int]:
-    """How many earlier scans put each ticker in the top SHORTLIST_N.
-
-    This exists because repeat appearances turned out to be a POSITIVE signal,
-    which is the opposite of how a recurring name usually reads. Measured on
-    the top-3 list over 163 decision dates, mean 30-session return by how many
-    times the name had already appeared:
-        1st appearance   n= 37   +1.52%   win 37.8%
-        2nd              n= 32   +3.32%   win 40.6%
-        3rd              n= 28   +7.16%   win 42.9%
-        4th-6th          n= 73   +7.66%   win 45.2%
-        7th-15th         n=144  +17.47%   win 74.3%
-        16th or later    n=175  +16.11%   win 72.0%
-    Monotonic until it plateaus around the 7th. A name showing up for the tenth
-    time is not a stale signal being repeated -- it is the best thing on the
-    list, and a name appearing for the first time is close to a coin flip.
-
-    TREAT THIS AS WEAK. Those 489 slots are filled by only 37 distinct tickers,
-    so the late-appearance rows are a handful of persistent names counted many
-    times over, not 175 independent observations. There is no lookahead (the
-    move profile's window closes 30 sessions before the decision), but a stock
-    that holds a top-3 rank for months is by construction one whose move regime
-    persisted, and this cannot separate "persistence predicts" from "persistence
-    is what we selected on". It is enough to stop treating a familiar name as
-    used up. It is not enough to size a position on.
-
-    An earlier version of this docstring quoted a decay after the 6th
-    appearance. That came from the broken date-pooling sweep described above
-    SHORTLIST_N and does not survive the corrected run.
-
-    Best-effort by design: returns {} on any failure. A missing streak column
-    must never cost you a scan that already succeeded.
-    """
-    if not tickers:
-        return {}
-    try:
-        client = bigquery.Client(project=project_id)
-        query = f"""
-        WITH ranked AS (
-          SELECT Ticker, Bar_Date,
-                 ROW_NUMBER() OVER (
-                   PARTITION BY Run_Timestamp ORDER BY Expected_Move DESC, Score DESC
-                 ) AS rn
-          FROM `{project_id}.{dataset_id}.{table_id}`
-          WHERE Bar_Date >= DATE_SUB(@bar, INTERVAL @days DAY)
-            AND Bar_Date < @bar
-        )
-        SELECT Ticker, COUNT(DISTINCT Bar_Date) AS appearances
-        FROM ranked
-        WHERE rn <= @n AND Ticker IN UNNEST(@tickers)
-        GROUP BY Ticker
-        """
-        job = client.query(query, job_config=bigquery.QueryJobConfig(query_parameters=[
-            bigquery.ScalarQueryParameter("bar", "DATE", bar_date),
-            bigquery.ScalarQueryParameter("days", "INT64", STREAK_LOOKBACK_DAYS),
-            bigquery.ScalarQueryParameter("n", "INT64", SHORTLIST_N),
-            bigquery.ArrayQueryParameter("tickers", "STRING", tickers),
-        ]))
-        return {row["Ticker"]: int(row["appearances"]) for row in job.result()}
-    except Exception as exc:
-        LOGGER.warning("Shortlist streak lookup failed (non-fatal): %s", exc)
-        return {}
-
-
-def _ordinal(n: int) -> str:
-    """2 -> '2nd'. 11-13 are the exceptions that a bare suffix table gets wrong."""
-    if 10 <= n % 100 <= 20:
-        suffix = "th"
-    else:
-        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-    return f"{n}{suffix}"
-
-
-def build_shortlist(candidates: pd.DataFrame, streaks: Optional[dict[str, int]] = None,
-                    n: int = SHORTLIST_N) -> pd.DataFrame:
-    """The top n of the already-ranked list, plus the two decision columns.
-
-    Adds nothing to the ranking -- `candidates` arrives sorted by Expected_Move
-    and this takes the head of it. What it adds is the context needed to act on
-    a name rather than merely read it: how much pain per unit of move
-    (Pain_Ratio) and how long it has been on the list (Days_On_List).
-    """
-    short = candidates.head(n).copy()
-    if short.empty:
-        return short
-    short["Pain_Ratio"] = (
-        short["Expected_Move"] / short["Tail_Drawdown_Pct"].abs().clip(lower=0.01)
-    ).round(1)
-    streaks = streaks or {}
-    short["Days_On_List"] = [int(streaks.get(t, 0)) + 1 for t in short["Ticker"]]
-    return short
-
-
-def format_shortlist(short: pd.DataFrame, config: ScannerConfig) -> list[str]:
-    """Console block. Deliberately the same content the Telegram message sends,
-    so the phone and the terminal can never disagree about what to buy."""
-    if short.empty:
-        return ["SHORTLIST: nothing qualified today."]
-    lines = [
-        "=" * 78,
-        f"SHORTLIST -- the {len(short)} to act on. Hold ~{config.move_horizon_days} sessions.",
-        "=" * 78,
-        f"{'':<3}{'Ticker':<13}{'Action':<8}{'Buy below':>10}{'Stop':>9}{'Move%':>7}"
-        f"{'Pain':>6}{'Scans':>6}  Note",
-    ]
-    for i, (_, r) in enumerate(short.iterrows(), start=1):
-        ticker = str(r["Ticker"]).replace(".NS", "")
-        note = (f"{_ordinal(int(r['Days_On_List']))} scan on the list"
-                if r["Days_On_List"] > 1 else "new today")
-        lines.append(
-            f"{i:<3}{ticker:<13}{r['Action']:<8}{r['Entry']:>10.2f}{r['Stop_Loss']:>9.2f}"
-            f"{r['Expected_Move']:>6.1f}%{r['Pain_Ratio']:>6.1f}"
-            f"{r['Days_On_List']:>6}  {note}"
-        )
-    lines.append("")
-    lines.append("Pain = Move% / tail drawdown -- higher is a smoother ride. Shown, "
-                 "not filtered on: it failed a time split.")
-    lines.append("Scans = times on this list in the last 45 days. Higher has done "
-                 "better and keeps doing so: a 1st appearance averaged +1.5% over "
-                 "30 sessions, a 7th-or-later +17.5%. Only 37 names behind that.")
-    return lines
-
-
 def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
-                           short: Optional[pd.DataFrame] = None,
-                           horizon_days: int = 30) -> Optional[str]:
-    """
-    Builds the notification text: the shortlist, which is the same thing the
-    console prints at the top. Returns None only when the scan found nothing
-    at all.
+                           limit: int = 10) -> Optional[str]:
+    """Name and Action for the top `limit` rows, in the order the console prints.
 
-    Includes the actual run time (IST, not just the date) in the header --
-    with 4 scheduled runs a day, the same ticker can legitimately appear in
-    more than one, and "9:07 AM run" vs "3 PM run" for the same name is
-    very different information: was this signal just caught, or has it
-    already had hours to move since it first showed up.
+    Returns None only when the scan found nothing at all.
+
+    Sends the top of the ranked list, not fresh BUYs. The old
+    (Action == BUY and Setup_Age_Days == 1) filter selected the worse cohort:
+    BUY returned +0.33% against WATCH's +2.75% over 605 stored signals at a
+    10-session horizon, and through BLISSGVS's +177% run and E2E's +85% run the
+    scanner said WATCH every day, so Telegram said nothing at all.
+
+    Plain text, no parse_mode -- see send_telegram_notification.
     """
     if candidates.empty:
         return None
 
-    # Sends the SHORTLIST -- the same names the console prints, in the same
-    # order, with the same stops. Not the top 10, not fresh BUYs.
-    #
-    # The history of this function is a history of sending the wrong rows. It
-    # began as (Action == BUY and Setup_Age_Days == 1), and both halves of that
-    # selected badly: BUY returned +0.33% against WATCH's +2.75%, and the two
-    # setups that can produce a BUY are the worst two of the seven. Through
-    # BLISSGVS's +177% run and E2E's +85% run the scanner said WATCH every day,
-    # so Telegram said nothing at all. It then sent the top 10 by Expected_Move,
-    # which was honest but still a list to study rather than a decision.
-    #
-    # Three names, a price to buy below, and a stop. Everything else -- score,
-    # setup, upside dominance, the other 70 candidates -- is in the console
-    # output and in BigQuery for whoever wants to dig. This is the 5-second
-    # phone read that a position can be opened from.
+    rows = candidates.head(limit)
     run_time_ist = (dt.datetime.now(dt.timezone.utc) + IST_OFFSET).strftime("%Y-%m-%d %H:%M IST")
-
+    width = max((len(str(t).replace(".NS", "")) for t in rows["Ticker"]), default=10)
     lines = [f"Swing scan {run_time_ist}", ""]
-    if short is None or short.empty:
-        lines.append("Nothing qualified today.")
-        return "\n".join(lines)
-
-    # Two lines per name. Three names, so this lands at ~9 lines -- a glance
-    # rather than a scroll, which is the whole point of the message.
-    width = max(len(str(t).replace(".NS", "")) for t in short["Ticker"])
-    for n, (_, r) in enumerate(short.iterrows(), start=1):
+    for n, (_, r) in enumerate(rows.iterrows(), start=1):
         ticker = str(r["Ticker"]).replace(".NS", "")
-        streak = (f"  ({_ordinal(int(r['Days_On_List']))} scan)"
-                  if r["Days_On_List"] > 1 else "")
-        lines.append(f"{n:>2}. {ticker:<{width}}  {r['Action']}")
-        lines.append(f"    {r['Entry']:.0f} -> {r['Typical_Move_Price']:.0f}"
-                     f", stop {r['Stop_Loss']:.0f}{streak}")
-    lines.append("")
-    lines.append(f"Hold ~{horizon_days} sessions. {len(candidates)} candidates scanned.")
+        lines.append(f"{n}. {ticker:<{width}}  {r['Action']}")
+    if len(candidates) > len(rows):
+        lines += ["", f"Top {len(rows)} of {len(candidates)}."]
     return "\n".join(lines)
 
 
@@ -2431,12 +1934,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--limit", default=0, type=int)
     p.add_argument("--only-buy", action="store_true")
 
-    p.add_argument("--min-avg-volatility", default=3.5, type=float)
-    p.add_argument("--range-event-threshold", default=3.5, type=float)
-    p.add_argument("--min-volatile-days", default=30, type=int)
+    p.add_argument("--min-avg-volatility", default=ScannerConfig.min_avg_volatility, type=float)
+    p.add_argument("--range-event-threshold", default=ScannerConfig.range_event_threshold, type=float)
+    # Defaults MUST read the dataclass, never a literal. --min-volatile-days sat
+    # at a hardcoded 30 after the field moved to 12, so every local CLI run was
+    # silently stricter than the deployed HTTP path, which reads the dataclass.
+    p.add_argument("--min-volatile-days", default=ScannerConfig.min_volatile_days, type=int)
 
+    p.add_argument("--min-dip", default=ScannerConfig.min_dip_pct, type=float,
+                    help="How far below the 20-session high the stock must have fallen")
+    p.add_argument("--trend-ma", default=ScannerConfig.trend_ma_period, type=int,
+                    help="Moving average the stock must still be above")
     p.add_argument("--min-typical-move", default=ScannerConfig.min_typical_move_pct, type=float,
-                    help="Minimum typical move %% over move_horizon_days -- see run_move_profile")
+                    help="Recorded, not gated on, in this file -- see momentum.py")
     p.add_argument("--move-horizon-days", default=ScannerConfig.move_horizon_days, type=int,
                     help="Forward window the move profile measures over")
     p.add_argument("--min-persistence-sample", default=ScannerConfig.min_persistence_sample, type=int)
@@ -2483,7 +1993,7 @@ def parse_args() -> argparse.Namespace:
 # =========================================================
 def main(request: Any = None) -> Optional[tuple[str, int]]:
     """Run as either a CLI program or an HTTP Cloud Function.
-
+    
     Functions Framework calls the configured entry point with the Flask
     request object.  The optional argument keeps ``python swings.py``
     working while making ``main`` a valid Cloud Function HTTP handler.
@@ -2510,6 +2020,8 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
             range_event_threshold=float(body.get("range_event_threshold", ScannerConfig.range_event_threshold)),
             min_volatile_days=int(body.get("min_volatile_days", ScannerConfig.min_volatile_days)),
             min_typical_move_pct=float(body.get("min_typical_move", ScannerConfig.min_typical_move_pct)),
+            min_dip_pct=float(body.get("min_dip", ScannerConfig.min_dip_pct)),
+            trend_ma_period=int(body.get("trend_ma", ScannerConfig.trend_ma_period)),
             move_horizon_days=int(body.get("move_horizon_days", ScannerConfig.move_horizon_days)),
             min_persistence_sample=int(body.get("min_persistence_sample", ScannerConfig.min_persistence_sample)),
             min_price=float(body.get("min_price", ScannerConfig.min_price)),
@@ -2544,6 +2056,8 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
             range_event_threshold=args.range_event_threshold,
             min_volatile_days=args.min_volatile_days,
             min_typical_move_pct=args.min_typical_move,
+            min_dip_pct=args.min_dip,
+            trend_ma_period=args.trend_ma,
             move_horizon_days=args.move_horizon_days,
             min_persistence_sample=args.min_persistence_sample,
             min_price=args.min_price,
@@ -2576,9 +2090,13 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
           f"(>= {config.min_volatility_ratio:.0%})")
     print(f"Stop: ATR/structure only, risk capped at {config.max_risk_pct}% "
           f"(no fixed profit floor -- exits are a human decision)")
-    print(f"Move profile: typical gain >= {config.min_typical_move_pct}% over "
-          f"{config.move_horizon_days} sessions "
-          f"({config.min_persistence_sample}+ eligible days in last {config.persistence_lookback})")
+    print(f"Swing rule: fallen >= {config.min_dip_pct:.0f}% from the 20-session high, "
+          f"still above the {config.trend_ma_period}-day average")
+    print(f"Quality floor: typical 30-session gain >= {config.min_typical_move_pct:.0f}% "
+          f"(a floor under the ranker, not the membership gate)")
+    print(f"Ranked by: median recovery from a dip, over the last "
+          f"{config.persistence_lookback} sessions ({config.zigzag_pct:.0f}% zigzag, "
+          f"{config.min_bounce_legs}+ completed legs)")
     print(f"Scanning {len(tickers)} tickers...")
     print("-" * 80)
 
@@ -2605,10 +2123,11 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
         # 0-100 scale (see the field comment), so there is no lower value left
         # that means anything as a relaxation hint. min_typical_move_pct is
         # what actually decides membership now.
-        print(f"  --min-typical-move 5         (lower move bar, now {config.min_typical_move_pct:.0f})")
+        print(f"  --min-dip 8                  (shallower dip, now {config.min_dip_pct:.0f}%)")
         print(f"  --min-avg-volatility 3.0     (lower volatility bar, now {config.min_avg_volatility})")
-        print(f"  --min-persistence-sample 30  (allow smaller sample, now {config.min_persistence_sample})")
         print(f"  --max-price 2000             (widen the universe, now {config.max_price:.0f})")
+        print("  A quiet day here is NORMAL: this rule fired on 75 of 164 tested")
+        print("  sessions. A dip that deep is not an everyday event.")
         return (message, 200) if request is not None else None
 
     display = candidates
@@ -2620,44 +2139,26 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
     shown = len(display)
     display = display.head(config.display_top_n)
 
-    # --- shortlist: computed before anything is printed, because it is the
-    # --- output that matters and the 73-row table is the appendix to it.
-    streaks = {}
-    if not no_bq:
-        try:
-            streaks = lookup_list_streak(
-                candidates.head(SHORTLIST_N)["Ticker"].tolist(),
-                _resolve_project_id(project_id), dataset_id, table_id,
-                candidates.iloc[0]["Bar_Date"],
-            )
-        except Exception as exc:
-            LOGGER.warning("Streak lookup skipped: %s", exc)
-    short = build_shortlist(candidates, streaks)
-
-    print()
-    for line in format_shortlist(short, config):
-        print(line)
-
     print("\n" + "-" * 100)
     # This label must keep matching the sort in scan_tickers. It has been wrong
     # twice: it claimed "by score" after Score stopped being the key, then
     # "BUY first" after Action stopped being one. A header that describes a
     # different ordering than the rows below it is worse than no header, because
     # it is believed.
-    print("RESULTS (ranked by Move% -- typical 30-session gain. Not by Score, not by Action)")
-    print("Age = consecutive days this Setup has held. Action/Setup describe today's price")
-    print("structure; they do NOT order the list and BUY has not been shown to beat WATCH.")
+    print("RESULTS (ranked by Bounce% -- this stock's median recovery from a dip)")
+    print(f"Every row has fallen >= {config.min_dip_pct:.0f}% from its 20-session high and is still")
+    print(f"above its {config.trend_ma_period}-day average. Action/Setup do NOT order the list.")
     print("-" * 100)
-    header = (f"{'Ticker':<13} {'Action':<7} {'Setup':<16} {'Age':>4} {'Score':>6} {'Vol%':>6} "
-              f"{'Upside%':>9} {'Stabil':>7} {'Move%':>8} {'TailDD':>8} {'RR':>5} "
+    header = (f"{'Ticker':<13} {'Action':<7} {'Setup':<16} {'Dip%':>7} {'Bounce%':>8} {'Legs':>5} "
+              f"{'Score':>6} {'Vol%':>6} {'Move%':>7} {'TailDD':>8} {'RR':>5} "
               f"{'Entry':>9} {'SL':>9} {'MovePx':>9}")
     print(header)
     print("-" * 100)
     for _, r in display.iterrows():
-        print(f"{r['Ticker']:<13} {r['Action']:<7} {r['Setup_Type']:<16} {r['Setup_Age_Days']:>4} "
+        print(f"{r['Ticker']:<13} {r['Action']:<7} {r['Setup_Type']:<16} "
+              f"{r['Dip_From_High_Pct']:>6.1f}% {r['Bounce_Median']:>7.1f}% {r['Bounce_Legs']:>5} "
               f"{r['Score']:>6.1f} {r['Avg_Volatility']:>5.1f}% "
-              f"{r['Upside_Dominance_Pct']:>8.0f}% {r['Move_Stability']:>6.1f} "
-              f"{r['Expected_Move']:>7.1f}% {r['Tail_Drawdown_Pct']:>7.1f}% {r['RR_Ratio']:>5.1f} "
+              f"{r['Expected_Move']:>6.1f}% {r['Tail_Drawdown_Pct']:>7.1f}% {r['RR_Ratio']:>5.1f} "
               f"{r['Entry']:>9.2f} {r['Stop_Loss']:>9.2f} {r['Typical_Move_Price']:>9.2f}")
 
     if output_path:
@@ -2680,8 +2181,7 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
             if not bot_token or not chat_id_raw:
                 print("\nTelegram notification skipped: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set.")
             else:
-                digest_text = format_telegram_digest(
-                    candidates, run_date, short, config.move_horizon_days)
+                digest_text = format_telegram_digest(candidates, run_date, config.display_top_n)
                 if digest_text is None:
                     # Only reachable when the scan found nothing at all. It used
                     # to say "no fresh Age==1 BUY signals", which stopped being
