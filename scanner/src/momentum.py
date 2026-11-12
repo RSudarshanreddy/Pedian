@@ -1259,7 +1259,7 @@ def now_state_of(data: pd.DataFrame, config: ScannerConfig) -> tuple[str, float,
     """(state, % below the window high, sessions since that high, the high).
 
     state is "MOVING", "SWING" or "". Uses closes only, up to and including the
-    latest bar the scan used -- at the 10:00 run that is the session in progress,
+    latest bar the scan used -- at the 09:30 run that is the session in progress,
     so the label describes the price the owner sees when the message arrives.
     """
     close = data["Close"].to_numpy(dtype=float)
@@ -2464,9 +2464,13 @@ def run_momentum(request: Any = None) -> Optional[tuple[str, int]]:
 def main(request: Any = None) -> Optional[tuple[str, int]]:
     """Entry point: the momentum scan, then -- over HTTP only -- the swing scan.
 
-    swings.py rides on this service's 10:00 call because the owner keeps three
-    scheduler jobs (2026-10-28). The two stay separate scanners: their own rules,
-    message and BigQuery table; only the trigger is shared. Both read the same
+    swings.py rides on this service's 09:30 call because the owner keeps three
+    scheduler jobs (2026-10-28). The call was at 10:00 until 12 Nov 2026; the owner
+    moved it earlier then. Not before 09:15: Yahoo lacks the previous session for
+    much of the market until trading starts, so a pre-open run would read stale
+    bars (form's 08:45 Yahoo fallback had prices only to 9 Nov on 12 Nov).
+
+    The two stay separate scanners: their own rules, message and BigQuery table; only the trigger is shared. Both read the same
     request body, so {"no_telegram": true, "no_bq": true} quiets both, and
     {"no_swings": true} runs momentum alone. A failure in either still lets the
     other run, and the response is a 500 if either failed.

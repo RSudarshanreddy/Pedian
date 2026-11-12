@@ -273,7 +273,7 @@ def market_gauge() -> tuple[float, dt.date] | None:
 
 def expected_session() -> dt.date | None:
     """The newest session the market has certainly traded before today: the bar date of
-    momentum.py's latest earlier run (it runs at 10:00 on the day's own bar). If form's
+    momentum.py's latest earlier run (it runs at 09:30 on the day's own bar). If form's
     prices end before this, they are a session or more behind -- see run()."""
     from google.cloud import bigquery
     today = dt.datetime.now(IST).date()
