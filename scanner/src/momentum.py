@@ -2470,8 +2470,9 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
     much of the market until trading starts, so a pre-open run would read stale
     bars (form's 08:45 Yahoo fallback had prices only to 9 Nov on 12 Nov).
 
-    The two stay separate scanners: their own rules, message and BigQuery table; only the trigger is shared. Both read the same
-    request body, so {"no_telegram": true, "no_bq": true} quiets both, and
+    The two stay separate scanners: their own rules, message and BigQuery table;
+    only the trigger is shared. Both read the same request body, so
+    {"no_telegram": true, "no_bq": true} quiets both, and
     {"no_swings": true} runs momentum alone. A failure in either still lets the
     other run, and the response is a 500 if either failed.
     """
