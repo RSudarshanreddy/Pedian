@@ -67,6 +67,11 @@ came while the gauge was OFF, and READY lost 3.7% a trade on this exit.
   are late (they end before the session momentum.py last traded on). On 28 Oct
   NSE refused the cloud, Yahoo had prices only to 26 Oct, and the 10:00 list was
   built on two-day-old prices. Each NSE file is now retried before falling back.
+  (12 Nov: that retry -- three tries in 15 seconds on one connection -- was not
+  enough; 8 of 16 mornings still fell back, including the first gauge-ON one. A
+  refused file is now retried over about three minutes, each try on a new
+  connection with NSE's cookies. Yahoo can't fill the gap: at 08:45 it lacks the
+  previous session, and rebuilding it from hourly bars undercounts volume by ~24%.)
 - Runs at 08:45 (was 10:00 and 14:00), and the action reads "BUY at the open".
   ICICI 5-minute bars for the same 250 trades: buying at the opening
   (pre-open) price beat buying at 09:20, 10:00, 12:00, 14:30 or the close by

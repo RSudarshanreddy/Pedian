@@ -17,6 +17,8 @@ from curl_cffi import requests
 
 UNIVERSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 BHAVCOPY_URL = "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{:%Y%m%d}_F_0000.csv.zip"
+NSE_HOME = "https://www.nseindia.com/"
+REFUSED_WAITS = (10, 30, 60, 90)     # seconds before each retry of a refused file, each on a new connection
 SERIES = ("EQ", "BE", "BZ")          # the main board; SME and debt series are left out
 COMMON_RATIOS = (1 / 100, 1 / 50, 1 / 25, 1 / 20, 1 / 10, 1 / 6, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 2 / 3,
                  2, 5, 10)           # splits, bonuses (1:1 -> 1/2, 2:1 -> 1/3, 3:2 -> 2/5) and consolidations
@@ -54,28 +56,48 @@ def download(symbols: list[str], period: str = "4y", chunk: int = 100,
     return bars
 
 
-def bhavcopy(day: dt.date, session: requests.Session, attempts: int = 3) -> pd.DataFrame | None:
-    """NSE's end-of-day file for one session, or None when there is none (a holiday, or not
-    published yet -- NSE puts it out in the evening).
+def nse_session() -> requests.Session:
+    """A new connection to NSE, carrying the cookies its home page sets."""
+    session = requests.Session(impersonate="chrome")
+    try:
+        session.get(NSE_HOME, timeout=20)
+    except Exception:
+        pass                          # the files are usually served without the cookies too
+    return session
 
-    Retried: NSE refuses cloud servers intermittently (403), and one refused file used to fail
-    the whole ~30-file fetch and drop form onto Yahoo, which can be a session behind -- the
-    28 Oct 10:00 run read prices to 26 Oct that way."""
-    for attempt in range(attempts):
-        r = session.get(BHAVCOPY_URL.format(day), timeout=30)
-        if r.status_code == 404:
-            return None
-        if r.ok:
+
+def bhavcopy(day: dt.date, session: requests.Session) -> tuple[pd.DataFrame | None, requests.Session]:
+    """NSE's end-of-day file for one session, or None when there is none (a holiday, or not
+    published yet -- NSE puts it out in the evening). Also returns the session that worked,
+    for the next file.
+
+    NSE refuses Google's servers on about half of form's mornings: 8 of 16 runs, 21 Oct -
+    12 Nov, fell back to Yahoo, which at 08:45 lacks the previous session (on 12 Nov it had
+    prices only to 9 Nov, so the first gauge-ON morning was WATCH ONLY). The old retry asked
+    three times in 15 seconds on the same connection, and every refused morning was refused
+    all three times. So a refused file is retried over about three minutes, each time on a
+    new connection with fresh cookies -- a new connection can leave from a different Google
+    address. NSE has also refused a whole morning (21 Oct, 10:00 and 14:00), which no retry
+    fixes; then form still falls back to Yahoo and marks the prices late."""
+    for wait in (*REFUSED_WAITS, None):
+        try:
+            r = session.get(BHAVCOPY_URL.format(day), timeout=30)
+            if r.status_code == 404:
+                return None, session
+            r.raise_for_status()
             break
-        if attempt < attempts - 1:
-            time.sleep(5 * (attempt + 1))
-    r.raise_for_status()
+        except Exception as exc:
+            if wait is None:
+                raise
+            print(f"  NSE refused {day:%d %b} ({exc}); retrying in {wait}s on a new connection")
+            time.sleep(wait)
+            session = nse_session()
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:
         df = pd.read_csv(z.open(z.namelist()[0]))
     df = df[df.SctySrs.isin(SERIES)].drop_duplicates("TckrSymb")
     return pd.DataFrame({"symbol": df.TckrSymb, "Open": df.OpnPric, "High": df.HghPric, "Low": df.LwPric,
                          "Close": df.ClsPric, "Volume": df.TtlTradgVol,
-                         "date": pd.Timestamp(day)})
+                         "date": pd.Timestamp(day)}), session
 
 
 def split_ratio(gap: float) -> float:
@@ -92,10 +114,12 @@ def split_ratio(gap: float) -> float:
 def nse_bars(symbols: list[str], sessions: int, until: dt.date) -> dict[str, pd.DataFrame]:
     """The last `sessions` sessions up to `until`, straight from NSE's end-of-day files,
     adjusted for splits and bonuses (see split_ratio) the way Yahoo adjusts them."""
-    session, days, day = requests.Session(impersonate="chrome"), [], until
+    session, days, day = nse_session(), [], until
     while len(days) < sessions and day > until - dt.timedelta(days=sessions * 2 + 20):
-        if day.weekday() < 5 and (b := bhavcopy(day, session)) is not None:
-            days.append(b)
+        if day.weekday() < 5:
+            b, session = bhavcopy(day, session)
+            if b is not None:
+                days.append(b)
         day -= dt.timedelta(days=1)
     if not days:
         return {}

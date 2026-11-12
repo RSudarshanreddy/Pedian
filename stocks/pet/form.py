@@ -414,15 +414,17 @@ def run() -> dict:
 
 
 def main(request: Any = None):
-    """Cloud Run entry point (functions-framework) and command line. Only scheduled runs
-    record to BigQuery; a request body of {"no_telegram": true} skips the message (for tests)."""
+    """Cloud Run entry point (functions-framework) and command line. Only HTTP runs record
+    to BigQuery; a request body of {"no_telegram": true} skips the message and
+    {"no_bq": true} the recording, as in momentum.py and swings.py (for tests)."""
     out = run()
     print(out["details"])
     if request is None:
         return None
     body = request.get_json(silent=True) or {}
     try:
-        record(out["shortlist"], out["prices_to"], out["source"], out["gauge_pct"])
+        if not body.get("no_bq"):
+            record(out["shortlist"], out["prices_to"], out["source"], out["gauge_pct"])
     except Exception as exc:          # recording must never stop the message
         print(f"recording failed: {exc}")
     if not body.get("no_telegram"):
