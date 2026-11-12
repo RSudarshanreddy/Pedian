@@ -2016,13 +2016,13 @@ def listed_days(table: str, names: list[str], run_date: dt.date, project_id: str
     return out
 
 
-def action_for(buy: bool, days: Any, plan: str) -> str:
-    """The Action column: the plan on a BUY day, else WATCH -- plus how long the
-    name has been listed, when known."""
-    tag = ""
-    if days is not None and not (isinstance(days, float) and np.isnan(days)) and not pd.isna(days):
-        tag = " (new today)" if int(days) == 1 else f" (day {int(days)})"
-    return (plan if buy else "WATCH") + tag
+def day_tag(days: Any) -> str:
+    """How many run days in a row the name has been listed, when known: " (new)" or
+    " (day N)". Worth reading for MOVING: later days did better (dayk.py, 28 Oct, all
+    four halves -- days 2-3 +0.73 and days 4+ +1.18 a trade over day 1). Not a BUY gate."""
+    if days is None or pd.isna(days):
+        return ""
+    return " (new)" if int(days) == 1 else f" (day {int(days)})"
 
 
 def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
@@ -2043,6 +2043,11 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     without a plan: the owner sees which stocks hold up while the market is
     against movers, but nothing reads as a buy.
 
+    The owner's layout (2026-11-12, "more readable"): the day's state and plan
+    once at the top, then one short line per stock -- name, price, days listed.
+    It replaced "Stock | Score | Action", which repeated the same plan on every
+    line. The order is still Score; the number is no longer printed.
+
     Plain text, no parse_mode -- see send_telegram_notification.
     """
     if candidates.empty:
@@ -2053,45 +2058,43 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     # look fresher than the prices are.
     bars = pd.to_datetime(candidates["Bar_Date"]).dt.date
     bar = bars.max()
-    when = (f"{bar:%d %b} (session in progress)"
+    when = (f"{bar:%d %b}, session in progress"
             if bar == now_ist.date() and now_ist.time() < dt.time(15, 45) else f"close of {bar:%d %b}")
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
     breadth = (float(candidates["Market_Breadth_Pct"].iloc[0])
                if "Market_Breadth_Pct" in candidates else float("nan"))
-    avg = f"{config.market_ma_sessions}-day average"
     if not np.isfinite(breadth):
         # Fails CLOSED, like form.py: the gauge is the layer that protects the
         # owner, so "unknown" must never read as a buy.
-        market, buy = "Market gauge unavailable this run -- WATCH ONLY until it is.", False
+        state, buy = "WATCH ONLY (market gauge unavailable), no buys", False
     elif breadth >= config.market_breadth_min_pct:
-        market, buy = f"Market: {breadth:.0f}% of stocks above their {avg} -- WITH movers.", True
+        state, buy = f"BUY DAY (market {breadth:.0f}%)", True
     else:
-        market, buy = (f"Market: {breadth:.0f}% of stocks above their {avg} -- AGAINST movers.\n"
-                       f"No new buys. Lists are WATCH ONLY."), False
-    # The owner's format (2026-10-28), shared by momentum, swings and form:
-    # one line per stock -- Stock | Score | Action. On a BUY day the action
-    # carries the plan; otherwise it is WATCH.
-    lines = [f"MOMENTUM  {now_ist:%d %b %H:%M} IST -- prices {when}{mixed}", market, ""]
+        state, buy = f"WATCH ONLY (market {breadth:.0f}%), no buys", False
     moving = candidates[candidates["Now_State"] == "MOVING"].sort_values("Score", ascending=False)
+    shown = moving.head(LIST_SHOWN)
+    dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
+    lines = [f"MOVING | {bar:%d %b} | {state}"]
+    if buy and len(shown):
+        # 14:30: ICICI 5-minute bars, 2026-10-28 -- MOVING names bought at 14:30
+        # did +0.29 a trade better than at the open, and +0.42 at the close,
+        # on all four halves; they tend to dip during the day.
+        exit_ = (f"sell all on {dates[0]:%d %b}." if len(dates) == 1 else
+                 "sell on the date on each line." if dates else f"sell after {config.moving_hold_sessions} sessions.")
+        lines.append(f"Buy after 14:30, same amount each. No GTT: {exit_}")
+    lines.append(f"Prices: {when}{mixed} | run {now_ist:%H:%M} IST")
+    lines.append("")
     if moving.empty:
         lines.append("No names today.")
     else:
-        shown = moving.head(LIST_SHOWN)
-        lines.append("Stock | Score | Action")
         for _, r in shown.iterrows():
-            name = str(r["Ticker"]).replace(".NS", "")
-            plan = (f"BUY after 14:30, sell by {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
-                    if pd.notna(r.get("Plan_Sell_By")) else "BUY after 14:30")
-            lines.append(f"{name} | {r['Score']:.0f} | {action_for(buy, r.get('Listed_Days'), plan)}")
+            line = f"{str(r['Ticker']).replace('.NS', '')} {r['Price']:,.0f}"
+            if buy and len(dates) > 1 and pd.notna(r.get("Plan_Sell_By")):
+                line += f", sell {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
+            lines.append(line + day_tag(r.get("Listed_Days")))
         lines.append("")
-        lines.append(f"{len(shown)} of {len(moving)} shown. Score orders the list; it is not a forecast.")
-        if buy:
-            # 14:30: ICICI 5-minute bars, 2026-10-28 -- MOVING names bought at 14:30
-            # did +0.29 a trade better than at the open, and +0.42 at the close,
-            # on all four halves; they tend to dip during the day.
-            lines.append("Buy after 14:30 (tested: momentum names dip during the day). "
-                         "No price stop: sell on the date. Same amount in each.")
+        lines.append(f"{len(shown)} of {len(moving)} names, best Score first (Score orders; it is not a forecast).")
     text = "\n".join(lines)
     return text if len(text) <= TELEGRAM_MAX else text[:TELEGRAM_MAX - 40] + "\n... (cut to fit Telegram)"
 

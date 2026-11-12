@@ -2002,7 +2002,7 @@ def trigger_dataform_run(
 
 LIST_SHOWN = 20     # names per Telegram list (the owner: "top 20"); every candidate is still stored
 TELEGRAM_MAX = 4096          # Bot API limit for one text message
-# listed_days / action_for are copies of momentum.py's. Not imported from it: this
+# listed_days / day_tag are copies of momentum.py's. Not imported from it: this
 # file must import on its own (the forward-test image ships it without momentum.py).
 def listed_days(table: str, names: list[str], run_date: dt.date, project_id: str,
                 dataset_id: str = "data_options") -> dict[str, int]:
@@ -2043,13 +2043,13 @@ def listed_days(table: str, names: list[str], run_date: dt.date, project_id: str
     return out
 
 
-def action_for(buy: bool, days: Any, plan: str) -> str:
-    """The Action column: the plan on a BUY day, else WATCH -- plus how long the
-    name has been listed, when known."""
-    tag = ""
-    if days is not None and not (isinstance(days, float) and np.isnan(days)) and not pd.isna(days):
-        tag = " (new today)" if int(days) == 1 else f" (day {int(days)})"
-    return (plan if buy else "WATCH") + tag
+def day_tag(days: Any) -> str:
+    """How many run days in a row the name has been listed, when known: " (new)" or
+    " (day N)". For swings, days 4+ looked weaker (dayk.py, 28 Oct: +1.9 vs ~+5 a
+    trade) but not consistently -- an open question for the review. Not a BUY gate."""
+    if days is None or pd.isna(days):
+        return ""
+    return " (new)" if int(days) == 1 else f" (day {int(days)})"
 
 
 def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
@@ -2066,6 +2066,11 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     sees which dips exist while the market is against movers, but nothing reads
     as a buy. Same gauge and wording as momentum.py.
 
+    The owner's layout (2026-11-12, "more readable"): the day's state and plan
+    once at the top, then one short line per stock -- name, price, its GTT on a
+    BUY day, days listed. It replaced "Stock | Score | Action". The order is
+    still Score; the number is no longer printed.
+
     Plain text, no parse_mode -- see send_telegram_notification.
     """
     if candidates.empty:
@@ -2073,43 +2078,42 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     now_ist = dt.datetime.now(dt.timezone.utc) + IST_OFFSET
     bars = pd.to_datetime(candidates["Bar_Date"]).dt.date
     bar = bars.max()
-    when = (f"{bar:%d %b} (session in progress)"
+    when = (f"{bar:%d %b}, session in progress"
             if bar == now_ist.date() and now_ist.time() < dt.time(15, 45) else f"close of {bar:%d %b}")
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
     breadth = (float(candidates["Market_Breadth_Pct"].iloc[0])
                if "Market_Breadth_Pct" in candidates else float("nan"))
-    avg = f"{config.market_ma_sessions}-day average"
     if not np.isfinite(breadth):
         # Fails CLOSED, like form.py: the gauge is the layer that protects the
         # owner, so "unknown" must never read as a buy.
-        market, buy = "Market gauge unavailable this run -- WATCH ONLY until it is.", False
+        state, buy = "WATCH ONLY (market gauge unavailable), no buys", False
     elif breadth >= config.market_breadth_min_pct:
-        market, buy = f"Market: {breadth:.0f}% of stocks above their {avg} -- WITH movers.", True
+        state, buy = f"BUY DAY (market {breadth:.0f}%)", True
     else:
-        market, buy = (f"Market: {breadth:.0f}% of stocks above their {avg} -- AGAINST movers.\n"
-                       f"No new buys. List is WATCH ONLY."), False
-    # The owner's format (2026-10-28), shared by momentum, swings and form:
-    # one line per stock -- Stock | Score | Action. On a BUY day the action
-    # carries the plan (GTT at the old closing high, sell-by date).
-    lines = [f"SWINGS  {now_ist:%d %b %H:%M} IST -- prices {when}{mixed}", market, ""]
+        state, buy = f"WATCH ONLY (market {breadth:.0f}%), no buys", False
     ranked = candidates.sort_values("Score", ascending=False)
     shown = ranked.head(LIST_SHOWN)
-    lines.append("Stock | Score | Action")
-    for _, r in shown.iterrows():
-        name = str(r["Ticker"]).replace(".NS", "")
-        plan = f"BUY now, GTT {r['Plan_Target']:,.0f}"
-        if pd.notna(r.get("Plan_Sell_By")):
-            plan += f", sell by {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
-        lines.append(f"{name} | {r['Score']:.0f} | {action_for(buy, r.get('Listed_Days'), plan)}")
-    lines.append("")
-    lines.append(f"{len(shown)} of {len(ranked)} shown. Score orders the list; it is not a forecast.")
+    dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
+    lines = [f"SWINGS | {bar:%d %b} | {state}"]
     if buy:
         # "now": ICICI 5-minute bars, 2026-10-28 -- swing names bought at 12:00,
         # 14:30 or the close did 0.4-0.5 a trade worse than at the open, on all
         # four halves; 10:00 was -0.2 (mixed). Buy as soon as the list arrives.
-        lines.append("Buy now -- waiting until the afternoon cost 0.4 a trade in the test. "
-                     "No price stop: GTT at the old high, else sell on the date. Same amount in each.")
+        exit_ = (f"or on {dates[0]:%d %b} if it hasn't hit." if len(dates) == 1 else
+                 "or on the date on each line." if dates else f"or after {config.swing_hold_sessions} sessions.")
+        lines.append(f"Buy now, same amount each. No stop: sell at the GTT (the old high), {exit_}")
+    lines.append(f"Prices: {when}{mixed} | run {now_ist:%H:%M} IST")
+    lines.append("")
+    for _, r in shown.iterrows():
+        line = f"{str(r['Ticker']).replace('.NS', '')} {r['Price']:,.0f}"
+        if buy:
+            line += f" -> GTT {r['Plan_Target']:,.0f}"
+            if len(dates) > 1 and pd.notna(r.get("Plan_Sell_By")):
+                line += f", sell {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
+        lines.append(line + day_tag(r.get("Listed_Days")))
+    lines.append("")
+    lines.append(f"{len(shown)} of {len(ranked)} names, best Score first (Score orders; it is not a forecast).")
     text = "\n".join(lines)
     return text if len(text) <= TELEGRAM_MAX else text[:TELEGRAM_MAX - 40] + "\n... (cut to fit Telegram)"
 

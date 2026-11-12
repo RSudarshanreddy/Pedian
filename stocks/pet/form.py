@@ -321,51 +321,35 @@ def sell_by(prices_to: dt.date) -> dt.date:
 
 def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: dt.date, source: str,
                expected: dt.date | None = None) -> str:
-    """The Telegram message, in the format shared with momentum.py and swings.py
-    (the owner's, 2026-10-28): the gauge, then Stock | Score | Action. Score is
-    form's own -- leg size x share of up days, x100 -- the order READY is ranked
-    in; it is not on the other two lists' scale. On a BUY day the action carries
-    the plan: GTT at the peak, exit on a close below halfway, sell-by date.
+    """The Telegram message, laid out like momentum.py's and swings.py's (the owner's,
+    2026-11-12, "more readable"): the day's state and plan once at the top, then one
+    short line per READY stock -- price, GTT and exit line on a BUY day, days listed.
+    It replaced "Stock | Score | Action". The order is still form's own score (leg
+    size x share of up days); the number is no longer printed.
 
     `expected` is the newest session already traded (expected_session). Prices that
     end before it are late -- NSE refused the cloud and Yahoo lagged -- and a READY
     judged on them is a different list, so nothing is marked BUY."""
-    lines = [f"FORM  {dt.datetime.now(IST):%d %b %H:%M} IST -- prices close of {prices_to:%d %b}"
-             + (" (Yahoo)" if source == "yahoo" else "")]
     late = expected is not None and prices_to < expected
-    if late:
-        lines.append(f"Prices are late: {expected:%d %b} has traded but is missing. WATCH ONLY today.")
     age = (dt.datetime.now(IST).date() - gauge[1]).days if gauge is not None else None
+    notes = []
+    if late:
+        notes.append(f"Prices are late: {expected:%d %b} has traded but is missing.")
     if gauge is None:
         # Conservative: the gauge comes from another service's table, so "unknown" is
         # a real state here (e.g. before momentum.py's first run that stores it).
-        buy = False
-        lines.append("Market gauge unavailable -- WATCH ONLY until it is.")
+        buy, market = False, "market gauge unavailable"
     elif age > GAUGE_MAX_AGE_DAYS:
         # Stale: momentum.py has not stored a reading for days (outside review,
         # 2026-10-28). An old reading must not keep saying BUY.
-        buy = False
-        lines.append(f"Market gauge is from {gauge[1]:%d %b} ({age} days old) -- WATCH ONLY until it updates.")
+        buy, market = False, f"market gauge {age} days old"
     else:
         pct, day = gauge
         buy = pct >= GAUGE_MIN and not late
-        lines.append(f"Market ({day:%d %b}): {pct:.0f}% of stocks above their 50-day average -- "
-                     + ("WITH movers." if pct >= GAUGE_MIN else "AGAINST movers.\nNo new buys. List is WATCH ONLY."))
-    lines.append("")
-    if not len(s):
-        lines.append("No names today.")
-        return "\n".join(lines)
-    lines.append("Stock | Score | Action")
-    for sym, r in s.iterrows():
-        action = (f"BUY at the open, GTT {r.peak:,.0f}, exit below {r.halfway:,.0f}, "
-                  f"sell by {sell_by(prices_to):%d %b}") if buy else "WATCH"
-        k = r.get("listed_days")
-        if k is not None and pd.notna(k):
-            action += " (new today)" if int(k) == 1 else f" (day {int(k)})"
-        lines.append(f"{sym} | {float(r.score) * 100:.0f} | {action}")
-    lines.append("")
-    lines.append(f"{len(s)} READY (healthy 4-7% pullback). Score orders the list; it is not a forecast.")
-    if buy:
+        market = f"market {pct:.0f}%" + (f" on {day:%d %b}" if day != prices_to else "")
+    state = f"BUY DAY ({market})" if buy else f"WATCH ONLY ({market}), no buys"
+    lines = [f"FORM | {prices_to:%d %b} close | {state}"]
+    if buy and len(s):
         # "at the open": ICICI 5-minute bars, 2026-10-28 -- form names bought at
         # 09:20 or any later time did 0.26-0.40 a trade worse than at the opening
         # (pre-open) price, on all four halves. Hence the list goes out before the open:
@@ -375,9 +359,26 @@ def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: 
         # opens at or below halfway has already broken its setup. Rare -- 3 of 250
         # gauge-ON trades -- so it changes the average by +0.02, but it stops a
         # pointless or broken trade at no cost.
-        lines.append("Buy at the open: place orders 9:00-9:08 (pre-open). Skip a stock whose "
-                     "pre-open price is above its GTT or below its exit line.")
-        lines.append("Exit on a close below the line, or sell on the date. Same amount in each.")
+        lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. Sell at the GTT, "
+                     f"on a close below the exit, or on {sell_by(prices_to):%d %b}.")
+        lines.append("Skip a stock if its pre-open price is above its GTT or below its exit.")
+    lines += notes
+    lines.append(f"Prices: close of {prices_to:%d %b}" + (" (Yahoo)" if source == "yahoo" else "")
+                 + f" | run {dt.datetime.now(IST):%H:%M} IST")
+    lines.append("")
+    if not len(s):
+        lines.append("No names today.")
+        return "\n".join(lines)
+    for sym, r in s.iterrows():
+        line = f"{sym} {float(r.price):,.0f}"
+        if buy:
+            line += f" -> GTT {r.peak:,.0f} | exit below {r.halfway:,.0f}"
+        k = r.get("listed_days")
+        if k is not None and pd.notna(k):
+            line += " (new)" if int(k) == 1 else f" (day {int(k)})"
+        lines.append(line)
+    lines.append("")
+    lines.append(f"{len(s)} READY (a healthy 4-7% pullback in a steady rise), best leg first.")
     return "\n".join(lines)
 
 
