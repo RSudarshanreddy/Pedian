@@ -23,11 +23,14 @@ Prices come from NSE's own end-of-day files (data.nse_bars), out the same evenin
 Yahoo was a day or two late -- on 9 Oct it still lacked 8 Oct, which changed 7 of
 the 10 names -- so it is only the fallback, and the message then says so.
 
-Deployed as the `form` Cloud Run service, called at 08:45 IST on weekdays (since
-2026-10-28; it was 10:00 and 14:00), so the list arrives before the 9:00-9:08
-pre-open order window: READY names bought at the opening price did 0.26-0.40 a
-trade better than at any later time (ICICI 5-minute bars, all four halves). It
-sends the list to the same Telegram chat as the momentum scanner.
+Deployed as the `form` Cloud Run service, called at 19:00 IST on weekdays (since
+2026-11-12; 08:45 from 2026-10-28, and 10:00 and 14:00 before that), on that day's
+close from NSE's evening files, so the list is in hand well before the next
+morning's 9:00-9:08 pre-open order window: READY names bought at the opening price
+did 0.26-0.40 a trade better than at any later time (ICICI 5-minute bars, all four
+halves). The owner's call: the 08:45 list was the same close, delivered in a rush,
+and NSE refused the 08:45 download on 8 of 16 mornings. It sends the list to the
+same Telegram chat as the momentum scanner.
 A bar for today is never used before the close -- the list is always judged on
 complete sessions, as in the test -- and the message names the close it is on.
 """
@@ -262,8 +265,8 @@ def last_session(bars: dict[str, pd.DataFrame]) -> pd.Timestamp:
 def market_gauge() -> tuple[float, dt.date] | None:
     """The market gauge from the latest momentum run: the share of every stock in its
     price/liquidity range above its own 50-day average. form's own bars are 30 sessions,
-    too short for a 50-day average, so it reads the value momentum.py stores. At 08:45
-    that is the previous day's run; the message says which day."""
+    too short for a 50-day average, so it reads the value momentum.py stores. At the
+    19:00 run that is the same day's 09:30 reading; the message says which day."""
     from google.cloud import bigquery
     rows = list(bigquery.Client(project=PROJECT).query(f"""
         SELECT Market_Breadth_Pct AS pct, Run_Date AS day FROM `{PROJECT}.data_options.momentum`
@@ -272,15 +275,19 @@ def market_gauge() -> tuple[float, dt.date] | None:
 
 
 def expected_session() -> dt.date | None:
-    """The newest session the market has certainly traded before today: the bar date of
-    momentum.py's latest earlier run (it runs at 09:30 on the day's own bar). If form's
-    prices end before this, they are a session or more behind -- see run()."""
+    """The newest session the market has certainly traded and closed: the bar date of
+    momentum.py's latest run (it runs at 09:30 on the day's own bar) -- today's run once
+    the close is done, else the latest earlier one. If form's prices end before this,
+    they are a session or more behind -- see run(). Counting today's run after the close
+    matters since form moved to the evening (2026-11-12): otherwise a Yahoo fallback a
+    day behind would pass as current."""
     from google.cloud import bigquery
-    today = dt.datetime.now(IST).date()
+    now = dt.datetime.now(IST)
+    last = now.date() if now.time() >= CLOSE_DONE else now.date() - dt.timedelta(days=1)
     rows = list(bigquery.Client(project=PROJECT).query(f"""
-        SELECT MAX(Bar_Date) AS d FROM `{PROJECT}.data_options.momentum` WHERE Run_Date < @today""",
+        SELECT MAX(Bar_Date) AS d FROM `{PROJECT}.data_options.momentum` WHERE Run_Date <= @last""",
         job_config=bigquery.QueryJobConfig(query_parameters=[
-            bigquery.ScalarQueryParameter("today", "DATE", today)])).result())
+            bigquery.ScalarQueryParameter("last", "DATE", last)])).result())
     return rows[0].d if rows and rows[0].d else None
 
 
@@ -339,7 +346,8 @@ def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: 
     if buy:
         # "at the open": ICICI 5-minute bars, 2026-10-28 -- form names bought at
         # 09:20 or any later time did 0.26-0.40 a trade worse than at the opening
-        # (pre-open) price, on all four halves. Hence the 08:45 run.
+        # (pre-open) price, on all four halves. Hence the list goes out before the open:
+        # 08:45 from 28 Oct, the evening before (19:00) since 12 Nov 2026.
         # The gap rule (outside review, 2026-10-28): a stock that opens at or above
         # its peak has no upside left (the GTT would fire at once), and one that
         # opens at or below halfway has already broken its setup. Rare -- 3 of 250

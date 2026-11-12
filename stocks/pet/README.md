@@ -73,6 +73,10 @@ came while the gauge was OFF, and READY lost 3.7% a trade on this exit.
   connection with NSE's cookies. Yahoo can't fill the gap: at 08:45 it lacks the
   previous session, and rebuilding it from hourly bars undercounts volume by ~24%.)
 - Runs at 08:45 (was 10:00 and 14:00), and the action reads "BUY at the open".
+  (12 Nov: moved to 19:00 the evening before, the owner's call. Same close, same
+  list, but in hand the night before instead of at 08:45, and NSE's files are
+  out by then; NSE refused the 08:45 download on 8 of 16 mornings. The late-price
+  check now counts the same day's momentum run once the close is done.)
   ICICI 5-minute bars for the same 250 trades: buying at the opening
   (pre-open) price beat buying at 09:20, 10:00, 12:00, 14:30 or the close by
   0.26-0.40 a trade, on both ticker and time halves.
