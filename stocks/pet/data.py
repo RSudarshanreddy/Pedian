@@ -66,7 +66,25 @@ def nse_session() -> requests.Session:
     return session
 
 
-def bhavcopy(day: dt.date, session: requests.Session) -> tuple[pd.DataFrame | None, requests.Session]:
+def trading_days(since: dt.date, until: dt.date) -> set[dt.date] | None:
+    """The weekdays NSE traded from `since` to `until`, read from Yahoo's Nifty 50 bars, so
+    nse_bars never asks for a holiday's file. NSE answers a refused request with 403 even for
+    a file that does not exist: on 12 Nov the holiday 10 Nov was refused five times and failed
+    the whole fetch. None when Yahoo can't say (nse_bars then walks every weekday, as before)."""
+    try:
+        idx = yf.download("^NSEI", start=since, end=until + dt.timedelta(days=1), interval="1d",
+                          auto_adjust=False, progress=False)
+        close = idx["Close"]
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        days = {d.date() for d in close.dropna().index if d.weekday() < 5}
+    except Exception:
+        return None
+    return days or None
+
+
+def bhavcopy(day: dt.date, session: requests.Session,
+             waits: tuple[int, ...] = REFUSED_WAITS) -> tuple[pd.DataFrame | None, requests.Session]:
     """NSE's end-of-day file for one session, or None when there is none (a holiday, or not
     published yet -- NSE puts it out in the evening). Also returns the session that worked,
     for the next file.
@@ -78,8 +96,8 @@ def bhavcopy(day: dt.date, session: requests.Session) -> tuple[pd.DataFrame | No
     all three times. So a refused file is retried over about three minutes, each time on a
     new connection with fresh cookies -- a new connection can leave from a different Google
     address. NSE has also refused a whole morning (21 Oct, 10:00 and 14:00), which no retry
-    fixes; then form still falls back to Yahoo and marks the prices late."""
-    for wait in (*REFUSED_WAITS, None):
+    fixes; then form still falls back to Yahoo and marks the prices late. `waits=()` asks once."""
+    for wait in (*waits, None):
         try:
             r = session.get(BHAVCOPY_URL.format(day), timeout=30)
             if r.status_code == 404:
@@ -114,10 +132,21 @@ def split_ratio(gap: float) -> float:
 def nse_bars(symbols: list[str], sessions: int, until: dt.date) -> dict[str, pd.DataFrame]:
     """The last `sessions` sessions up to `until`, straight from NSE's end-of-day files,
     adjusted for splits and bonuses (see split_ratio) the way Yahoo adjusts them."""
+    since = until - dt.timedelta(days=sessions * 2 + 20)
+    known = trading_days(since, until)
+    newest = max(known) if known else None
     session, days, day = nse_session(), [], until
-    while len(days) < sessions and day > until - dt.timedelta(days=sessions * 2 + 20):
-        if day.weekday() < 5:
-            b, session = bhavcopy(day, session)
+    while len(days) < sessions and day > since:
+        if day.weekday() < 5 and not (known and day < newest and day not in known):    # skip holidays
+            # After the index's newest bar a day is unknown: a holiday, or not published yet.
+            # Ask once and move on if refused; a missing traded day then shows up as late prices.
+            unsure = known is not None and day > newest
+            try:
+                b, session = bhavcopy(day, session, waits=() if unsure else REFUSED_WAITS)
+            except Exception:
+                if not unsure:
+                    raise
+                b = None
             if b is not None:
                 days.append(b)
         day -= dt.timedelta(days=1)
@@ -137,6 +166,37 @@ def nse_bars(symbols: list[str], sessions: int, until: dt.date) -> dict[str, pd.
         bars[sym] = out
     print(f"  NSE files: {len(days)} sessions, {panel.date.min():%d %b} to {panel.date.max():%d %b}, {len(bars)} stocks")
     return bars
+
+
+def dividend_adjusted(bars: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """The same bars with every price before an ex-dividend date scaled by 1 - dividend /
+    previous close, the way Yahoo adjusts them. NSE's files are not adjusted for dividends,
+    so an ex-date drop reads as a pullback: on 12 Nov SANOFI's ~Rs 75 dividend turned a 2.8%
+    pullback into 4.9% and made it READY, while form was tested on Yahoo's adjusted prices.
+    Dividends come from Yahoo; a stock with none, or that Yahoo lacks, is returned as it is.
+    Volume is left alone, as Yahoo leaves it."""
+    if not bars:
+        return {}
+    start = min(df.index[0] for df in bars.values()).date()
+    raw = yf.download([f"{s}.NS" for s in bars], start=start, interval="1d", actions=True,
+                      auto_adjust=False, group_by="ticker", threads=True, progress=False)
+    out = {}
+    for s, df in bars.items():
+        try:
+            frame = raw[f"{s}.NS"] if isinstance(raw.columns, pd.MultiIndex) else raw
+            paid = frame["Dividends"].dropna()
+        except KeyError:
+            out[s] = df
+            continue
+        factor = pd.Series(1.0, index=df.index)
+        for ex, amount in paid[paid > 0].items():
+            before = df.index < pd.Timestamp(ex).tz_localize(None).normalize()
+            if before.any() and not before.all():
+                prev = df.Close[before].iloc[-1]
+                if prev > amount:
+                    factor[before] *= 1 - amount / prev
+        out[s] = df.assign(**{k: df[k] * factor for k in ("Open", "High", "Low", "Close")})
+    return out
 
 
 def load_bars(refresh: bool = False) -> dict[str, pd.DataFrame]:

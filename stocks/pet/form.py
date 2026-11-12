@@ -150,6 +150,28 @@ def scan(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return pd.DataFrame(rows).T
 
 
+def rejudge_for_dividends(bars: dict[str, pd.DataFrame], t: pd.DataFrame) -> pd.DataFrame:
+    """The persistent stocks judged again on dividend-adjusted prices (data.dividend_adjusted).
+    NSE's files are raw, so a dividend inside the window reads as part of the pullback -- on
+    12 Nov SANOFI was READY on a 4.9% "pullback" that was 2.8% after its ~Rs 75 dividend --
+    while form was tested on Yahoo's adjusted prices. Only persistent stocks can be READY,
+    so only they are re-judged. If Yahoo can't say, the unadjusted judgement stands."""
+    if t.empty or "form" not in t:
+        return t
+    syms = [s for s in t.index[t.form.eq("persistent")] if s in bars]
+    try:
+        again = scan(data.dividend_adjusted({s: bars[s] for s in syms}))
+    except Exception as exc:
+        print(f"dividend check unavailable ({exc}); judged on unadjusted NSE prices")
+        return t
+    if again.empty:
+        return t
+    was, now = t.candidate.eq(True), again.candidate.eq(True)
+    flips = [f"{s} {'READY -> not' if was.get(s) else 'not -> READY'}" for s in again.index if was.get(s) != now[s]]
+    print("after dividends: " + (", ".join(flips) if flips else "no change"))
+    return pd.concat([t.drop(index=again.index), again])
+
+
 def shortlist(t: pd.DataFrame, days: dict[str, int] | None = None, n: int = LIST_SIZE) -> pd.DataFrame:
     """READY names, best leg (size x persistence) first, with how many run days in a
     row each has been READY (None when the history could not be read)."""
@@ -392,6 +414,8 @@ def run() -> dict:
     """The day's list: details for the log, the names-only message, and what to record."""
     bars, source = prices()
     t = scan(bars)
+    if source == "nse":               # Yahoo's prices are already adjusted
+        t = rejudge_for_dividends(bars, t)
     prices_to = last_session(bars).date()
     print(f"prices from {source} to {prices_to}; {len(t)} liquid stocks priced Rs {MIN_PRICE:.0f}+; "
           f"form: {t.form.value_counts().to_dict()}")
