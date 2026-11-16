@@ -1680,7 +1680,9 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
           f"{config.market_ma_sessions}-day average = {breadth}% "
           f"({'WITH' if breadth >= config.market_breadth_min_pct else 'AGAINST'} movers)")
     if not results:
-        return pd.DataFrame(), failures, 0
+        empty = pd.DataFrame()
+        empty.attrs["Market_Breadth_Pct"] = breadth      # for the "no names today" message
+        return empty, failures, 0
 
     df = pd.DataFrame(results)
     # The same value on every row of the run: it describes the market, not the stock.
@@ -2052,15 +2054,52 @@ def day_tag(days: Any) -> str:
     return " (new)" if int(days) == 1 else f" (day {int(days)})"
 
 
-def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
-                           config: ScannerConfig) -> Optional[str]:
-    """The market gauge, then the swing candidates as Stock | Score | Action.
+def send_digest(candidates: pd.DataFrame, run_date: str, config: ScannerConfig) -> None:
+    """Send the day's message to every chat in TELEGRAM_CHAT_ID. Never raises: a
+    Telegram hiccup must not fail the scan or the BigQuery write after it."""
+    try:
+        bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+        chat_id_raw = os.getenv("TELEGRAM_CHAT_ID")
+        if not bot_token or not chat_id_raw:
+            print("\nTelegram notification skipped: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set.")
+            return
+        chat_ids = [c.strip() for c in chat_id_raw.split(",") if c.strip()]
+        # NOT `failures` -- in main() that name holds the failed TICKER list from
+        # scan_tickers, and reusing it there once silently destroyed it.
+        telegram_failures = send_telegram_to_all(format_telegram_digest(candidates, run_date, config),
+                                                 bot_token, chat_ids)
+        if telegram_failures:
+            print(f"\nSent Telegram notification to {len(chat_ids) - len(telegram_failures)}/{len(chat_ids)} "
+                  f"recipient(s); failed: {telegram_failures}")
+        else:
+            print(f"\nSent Telegram notification to {len(chat_ids)} recipient(s).")
+    except Exception as exc:
+        print(f"\nTelegram notification skipped/failed: {exc}")
+        print("Use --no-telegram to suppress this.")
 
-    Returns None only when the scan found nothing at all. Up to LIST_SHOWN names,
-    by Score -- the format shared with momentum.py and form.py (the owner's,
-    2026-10-28). Score is not shown to predict; the tested edge (+2.13 over
-    random picks) is for the whole list in equal amounts. Storage and the
-    console keep the Bounce_Median order.
+
+def day_state(breadth: float, config: ScannerConfig) -> tuple[str, bool]:
+    """The message's header state from the market gauge, and whether it is a BUY day."""
+    if not np.isfinite(breadth):
+        # Fails CLOSED, like form.py: the gauge is the layer that protects the
+        # owner, so "unknown" must never read as a buy.
+        return "WATCH ONLY (market gauge unavailable), no buys", False
+    if breadth >= config.market_breadth_min_pct:
+        return f"BUY DAY (market {breadth:.0f}%)", True
+    return f"WATCH ONLY (market {breadth:.0f}%), no buys", False
+
+
+def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
+                           config: ScannerConfig) -> str:
+    """The market gauge, then the swing candidates.
+
+    Up to LIST_SHOWN names, by Score -- the format shared with momentum.py and
+    form.py (the owner's, 2026-10-28). Score is not shown to predict; the tested
+    edge (+2.13 over random picks) is for the whole list in equal amounts.
+    Storage and the console keep the Bounce_Median order.
+
+    A day with no names still gets a short message (2026-11-16): it used to send
+    nothing, and the owner read the silence on 16 Nov as "swings did not run".
 
     Below market_breadth_min_pct every action is WATCH, with no plan: the owner
     sees which dips exist while the market is against movers, but nothing reads
@@ -2073,25 +2112,21 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
 
     Plain text, no parse_mode -- see send_telegram_notification.
     """
-    if candidates.empty:
-        return None
     now_ist = dt.datetime.now(dt.timezone.utc) + IST_OFFSET
+    if candidates.empty:
+        state, _ = day_state(candidates.attrs.get("Market_Breadth_Pct", float("nan")), config)
+        return (f"SWINGS | {now_ist:%d %b} | {state}\n"
+                f"No names today: no stock is {config.min_dip_pct:.0f}%+ below its 20-session high "
+                f"while still above its {config.trend_ma_period}-day average. Normal in a strong rally.\n"
+                f"Run {now_ist:%H:%M} IST")
     bars = pd.to_datetime(candidates["Bar_Date"]).dt.date
     bar = bars.max()
     when = (f"{bar:%d %b}, session in progress"
             if bar == now_ist.date() and now_ist.time() < dt.time(15, 45) else f"close of {bar:%d %b}")
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
-    breadth = (float(candidates["Market_Breadth_Pct"].iloc[0])
-               if "Market_Breadth_Pct" in candidates else float("nan"))
-    if not np.isfinite(breadth):
-        # Fails CLOSED, like form.py: the gauge is the layer that protects the
-        # owner, so "unknown" must never read as a buy.
-        state, buy = "WATCH ONLY (market gauge unavailable), no buys", False
-    elif breadth >= config.market_breadth_min_pct:
-        state, buy = f"BUY DAY (market {breadth:.0f}%)", True
-    else:
-        state, buy = f"WATCH ONLY (market {breadth:.0f}%), no buys", False
+    state, buy = day_state(float(candidates["Market_Breadth_Pct"].iloc[0])
+                           if "Market_Breadth_Pct" in candidates else float("nan"), config)
     ranked = candidates.sort_values("Score", ascending=False)
     shown = ranked.head(LIST_SHOWN)
     dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
@@ -2381,6 +2416,8 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
         print(f"  --max-price 2000             (widen the universe, now {config.max_price:.0f})")
         print("  A quiet day here is NORMAL: this rule fired on 75 of 164 tested")
         print("  sessions. A dip that deep is not an everyday event.")
+        if not no_telegram:
+            send_digest(candidates, run_date, config)          # "no names today", not silence
         return (message, 200) if request is not None else None
 
     display = candidates
@@ -2428,34 +2465,7 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
               f"(top_n={config.top_n}). Raise --top-n or history is being lost.")
 
     if not no_telegram:
-        try:
-            bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-            chat_id_raw = os.getenv("TELEGRAM_CHAT_ID")
-            if not bot_token or not chat_id_raw:
-                print("\nTelegram notification skipped: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set.")
-            else:
-                digest_text = format_telegram_digest(candidates, run_date, config)
-                if digest_text is None:
-                    # Only reachable when the scan found nothing at all. It used
-                    # to say "no fresh Age==1 BUY signals", which stopped being
-                    # true when the digest switched to sending the top of the
-                    # ranked list rather than fresh BUYs.
-                    print("\nNo candidates -- Telegram notification skipped.")
-                else:
-                    chat_ids = [c.strip() for c in chat_id_raw.split(",") if c.strip()]
-                    # NOT `failures` -- that name already holds the failed
-                    # TICKER list from scan_tickers above, and reusing it here
-                    # silently destroyed it (it's still printed further up, but
-                    # anything added later would have read Telegram chat ids).
-                    telegram_failures = send_telegram_to_all(digest_text, bot_token, chat_ids)
-                    if telegram_failures:
-                        print(f"\nSent Telegram notification to {len(chat_ids) - len(telegram_failures)}/{len(chat_ids)} "
-                              f"recipient(s); failed: {telegram_failures}")
-                    else:
-                        print(f"\nSent Telegram notification to {len(chat_ids)} recipient(s).")
-        except Exception as exc:
-            print(f"\nTelegram notification skipped/failed: {exc}")
-            print("Use --no-telegram to suppress this.")
+        send_digest(candidates, run_date, config)
     bq_failed = False
     if not no_bq:
         try:
