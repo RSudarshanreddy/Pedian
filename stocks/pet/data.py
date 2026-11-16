@@ -18,6 +18,8 @@ from curl_cffi import requests
 UNIVERSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 BHAVCOPY_URL = "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{:%Y%m%d}_F_0000.csv.zip"
 NSE_HOME = "https://www.nseindia.com/"
+BOARD_MEETINGS_URL = ("https://www.nseindia.com/api/corporate-board-meetings?index=equities"
+                      "&from_date={:%d-%m-%Y}&to_date={:%d-%m-%Y}")
 REFUSED_WAITS = (10, 30, 60, 90)     # seconds before each retry of a refused file, each on a new connection
 SERIES = ("EQ", "BE", "BZ")          # the main board; SME and debt series are left out
 COMMON_RATIOS = (1 / 100, 1 / 50, 1 / 25, 1 / 20, 1 / 10, 1 / 6, 1 / 5, 1 / 4, 1 / 3, 2 / 5, 1 / 2, 2 / 3,
@@ -64,6 +66,32 @@ def nse_session() -> requests.Session:
     except Exception:
         pass                          # the files are usually served without the cookies too
     return session
+
+
+def board_meetings(since: dt.date, until: dt.date) -> dict[str, set[dt.date]] | None:
+    """Every NSE company's board meetings dated `since`..`until` -- results, fund raising,
+    dividends and the rest -- from NSE's bulk list (one call for every company), as symbol ->
+    dates. None if NSE refuses after the retries."""
+    session = nse_session()
+    for wait in (*REFUSED_WAITS[:2], None):
+        try:
+            r = session.get(BOARD_MEETINGS_URL.format(since, until), timeout=60)
+            r.raise_for_status()
+            rows = r.json()
+            break
+        except Exception as exc:
+            if wait is None:
+                print(f"  board meetings unavailable ({exc})")
+                return None
+            time.sleep(wait)
+            session = nse_session()
+    out: dict[str, set[dt.date]] = {}
+    for row in rows:
+        try:
+            out.setdefault(str(row["bm_symbol"]), set()).add(dt.datetime.strptime(row["bm_date"], "%d-%b-%Y").date())
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def trading_days(since: dt.date, until: dt.date) -> set[dt.date] | None:

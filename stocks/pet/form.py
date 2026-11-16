@@ -70,6 +70,17 @@ BQ_SCHEMA = (("run_date", "DATE"), ("run_timestamp", "TIMESTAMP"), ("prices_to",
              ("exit_below", "FLOAT"), ("momentum_rank", "INTEGER"), ("day_change_pct", "FLOAT"),
              ("slot", "STRING"), ("source", "STRING"), ("day1", "BOOL"), ("gauge_pct", "FLOAT"),
              ("listed_days", "INTEGER"))
+# DROPS, a paper test riding on this run (owner, 2026-11-16; see drops() below).
+DROP_BAND = (-10.0, -7.0)            # the day's fall, %: more than 7, less than 10
+DROP_MAX_VOLX = 3.0                  # the day's volume under 3x its prior 20-day average
+DROP_MIN_PRICE = 250.0               # the scanners' universe: previous close > 250, >= MIN_TRADED_CR
+DROP_TARGET = 0.03                   # paper GTT at +3% ...
+DROP_DAYS = 5                        # ... on any of the next 5 sessions, else sell at the 5th close
+DROP_COST = 0.25                     # round trip, % -- as in the test
+DROP_TABLE = f"{PROJECT}.data_options.drop_signals"
+DROP_SCHEMA = (("run_date", "DATE"), ("run_timestamp", "TIMESTAMP"), ("prices_to", "DATE"), ("symbol", "STRING"),
+               ("close", "FLOAT"), ("change_pct", "FLOAT"), ("vol_x", "FLOAT"), ("event_checked", "BOOL"),
+               ("target", "FLOAT"), ("sell_by", "DATE"), ("source", "STRING"))
 
 
 def analyse(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, v: np.ndarray) -> dict:
@@ -411,6 +422,141 @@ def record(s: pd.DataFrame, prices_to: dt.date, source: str, gauge_pct: float | 
     print(f"recorded {len(rows)} rows in {BQ_TABLE} for {now.date()} {slot}")
 
 
+def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tuple[pd.DataFrame, bool]:
+    """The day's drop signals -- a PAPER test, not a list to trade (owner, 2026-11-16).
+
+    Rule, fixed before testing: a stock that closed 7-10% down on the day, on under 3x its
+    usual volume, with no NSE board meeting (results, fund raising, dividend...) from the
+    previous session to the day. Paper buy at the day's close; paper GTT +3% on any of the
+    next 5 sessions, else sell at the 5th close. Tested (research/README.md, drop7_5d.py) on
+    never-seen 2022-24 and again on 2025-26, each against random stocks given the same exit:
+        2022-24  854 trades  88% touched +3%  +1.62 a trade  lead +0.47  all four halves
+        2025-26  697 trades  75% touched +3%  +0.83 a trade  lead +0.39
+    Fading (the 1-day version fell from +1.28 to +0.20), and an average loser is about -7%
+    (worst -38.6%), so it is paper-traded first: live only if the touch rate holds ~75%.
+
+    Returns the signals and whether the board-meeting check ran (False: NSE refused it, so
+    the names are listed unchecked)."""
+    rows = {}
+    for sym, df in bars.items():
+        if len(df) < 21 or df.index[-1].date() != prices_to:
+            continue
+        c, v = df.Close.to_numpy(float), df.Volume.to_numpy(float)
+        if c[-2] <= DROP_MIN_PRICE or np.mean(c[-21:-1] * v[-21:-1]) / 1e7 < MIN_TRADED_CR or np.mean(v[-21:-1]) <= 0:
+            continue
+        chg, volx = (c[-1] / c[-2] - 1) * 100, v[-1] / np.mean(v[-21:-1])
+        if DROP_BAND[0] < chg <= DROP_BAND[1] and volx < DROP_MAX_VOLX:
+            rows[sym] = {"close": c[-1], "change_pct": chg, "vol_x": volx, "prev_session": df.index[-2].date()}
+    d = pd.DataFrame(rows).T
+    if d.empty:
+        return d, True
+    if source == "nse":               # an ex-dividend drop is not a fall: judge on adjusted prices, like the test
+        try:
+            adj = data.dividend_adjusted({s: bars[s] for s in d.index})
+            keep = [s for s in d.index if DROP_BAND[0] < (adj[s].Close.iloc[-1] / adj[s].Close.iloc[-2] - 1) * 100 <= DROP_BAND[1]]
+            d = d.loc[keep]
+        except Exception as exc:
+            print(f"drops: dividend check unavailable ({exc})")
+    meetings = data.board_meetings(prices_to - dt.timedelta(days=7), prices_to)
+    if meetings is None:
+        return d, False
+    hit = [s for s in d.index if any(d.at[s, "prev_session"] <= m <= prices_to for m in meetings.get(s, ()))]
+    if hit:
+        print(f"drops: left out for a board meeting: {', '.join(hit)}")
+    return d.drop(index=hit), True
+
+
+def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
+    """Live paper results of earlier drop signals, from the same bars: each bought at its day's
+    close, sold at +3% (at the open if it opened above) within DROP_DAYS sessions, else at the
+    last of them. Trades still inside their 5 sessions are counted as open."""
+    done, hits, rets, open_ = 0, 0, [], 0
+    for r in past.itertuples():
+        df = bars.get(r.symbol)
+        if df is None:
+            continue
+        dates = [x.date() for x in df.index]
+        if r.prices_to not in dates:
+            continue
+        k = dates.index(r.prices_to)
+        entry, target, after = df.Close.iloc[k], df.Close.iloc[k] * (1 + DROP_TARGET), df.iloc[k + 1:k + 1 + DROP_DAYS]
+        out = None
+        for _, b in after.iterrows():
+            if b.Open >= target:
+                out = b.Open
+            elif b.High >= target:
+                out = target
+            if out is not None:
+                hits += 1
+                break
+        if out is None and len(after) == DROP_DAYS:
+            out = after.Close.iloc[-1]
+        if out is None:
+            open_ += 1
+            continue
+        done += 1
+        rets.append((out / entry - 1) * 100 - DROP_COST)
+    return {"closed": done, "hit": hits, "avg": float(np.mean(rets)) if rets else None, "open": open_}
+
+
+def drop_message(d: pd.DataFrame, checked: bool, prices_to: dt.date, score: dict | None, late: bool) -> str:
+    lines = [f"DROPS (paper test, do not trade) | {prices_to:%d %b} close",
+             "Fell 7-10% today, no board meeting, normal volume. Paper buy at the close; sell at +3% "
+             "within 5 days, else on day 5."]
+    if score is None:
+        lines.append("Score so far: unavailable this run.")
+    elif score["closed"]:
+        lines.append(f"Score so far: {score['closed']} closed, {score['hit']} hit +3% ({score['hit'] / score['closed']:.0%}), "
+                     f"{score['avg']:+.1f}% a trade; {score['open']} still open. Go live only if this holds near 75%.")
+    else:
+        lines.append(f"Score so far: no closed paper trades yet; {score['open']} open. Go live only if +3% hits hold near 75%.")
+    if late:
+        lines.append("Prices are late -- no new drops recorded today.")
+    elif not checked:
+        lines.append("Board meetings could not be checked today (NSE refused): names below are UNCHECKED.")
+    lines.append("")
+    if late or d.empty:
+        lines.append("No new drops today.")
+    for sym, r in d.sort_values("change_pct").iterrows():
+        lines.append(f"{sym} {float(r.close):,.0f} ({float(r.change_pct):+.1f}%) -> +3% at "
+                     f"{float(r.close) * (1 + DROP_TARGET):,.0f}, else sell {drop_sell_by(prices_to):%d %b}")
+    return "\n".join(lines)
+
+
+def drop_sell_by(prices_to: dt.date) -> dt.date:
+    return np.busday_offset(np.datetime64(prices_to, "D"), DROP_DAYS, roll="forward").astype(dt.date)
+
+
+def drop_past() -> pd.DataFrame:
+    """Earlier paper signals, one row per stock and day (none before the first recorded run)."""
+    from google.cloud import bigquery
+    client = bigquery.Client(project=PROJECT)
+    try:
+        client.get_table(DROP_TABLE)
+    except Exception:
+        return pd.DataFrame(columns=["symbol", "prices_to"])
+    return client.query(f"SELECT DISTINCT symbol, prices_to FROM `{DROP_TABLE}`").to_dataframe()
+
+
+def drop_record(d: pd.DataFrame, checked: bool, prices_to: dt.date, source: str) -> None:
+    """Keep the day's paper signals; a re-run on the same day replaces them."""
+    from google.cloud import bigquery
+    client = bigquery.Client(project=PROJECT)
+    schema = [bigquery.SchemaField(n, t) for n, t in DROP_SCHEMA]
+    client.create_table(bigquery.Table(DROP_TABLE, schema=schema), exists_ok=True)
+    now = dt.datetime.now(IST)
+    rows = [{"run_date": now.date().isoformat(), "run_timestamp": now.isoformat(), "prices_to": prices_to.isoformat(),
+             "symbol": sym, "close": float(r.close), "change_pct": float(r.change_pct), "vol_x": float(r.vol_x),
+             "event_checked": checked, "target": float(r.close) * (1 + DROP_TARGET),
+             "sell_by": drop_sell_by(prices_to).isoformat(), "source": source} for sym, r in d.iterrows()]
+    client.query(f"DELETE FROM `{DROP_TABLE}` WHERE prices_to = @d", job_config=bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("d", "DATE", prices_to)])).result()
+    if rows:
+        client.load_table_from_json(rows, DROP_TABLE, job_config=bigquery.LoadJobConfig(
+            schema=schema, write_disposition="WRITE_APPEND")).result()
+    print(f"recorded {len(rows)} drop signals in {DROP_TABLE} for {prices_to}")
+
+
 def run() -> dict:
     """The day's list: details for the log, the names-only message, and what to record."""
     bars, source = prices()
@@ -439,10 +585,24 @@ def run() -> dict:
     except Exception as exc:
         print(f"expected session unavailable: {exc}")
         expected = None
-    if expected is not None and prices_to < expected:
+    late = expected is not None and prices_to < expected
+    if late:
         print(f"PRICES LATE: to {prices_to}, but {expected} has traded -- no BUY marks")
+    try:                              # the drop paper test must never stop form's own list
+        dd, checked = (pd.DataFrame(), True) if late else drops(bars, prices_to, source)
+    except Exception as exc:
+        print(f"drops unavailable: {exc}")
+        dd, checked = pd.DataFrame(), True
+    try:
+        past = drop_past()
+        score = drop_score(bars, past[past.prices_to < prices_to])
+    except Exception as exc:
+        print(f"drop score unavailable: {exc}")
+        score = None
+    print(f"drops: {len(dd)} today ({'board meetings checked' if checked else 'UNCHECKED'}); score {score}")
     return {"details": digest(s, prices_to), "names": names_only(s, gauge, prices_to, source, expected),
-            "shortlist": s,
+            "shortlist": s, "late": late, "drops": dd, "drops_checked": checked,
+            "drop_text": drop_message(dd, checked, prices_to, score, late),
             "prices_to": prices_to, "source": source, "gauge_pct": gauge[0] if gauge else None}
 
 
@@ -452,6 +612,7 @@ def main(request: Any = None):
     {"no_bq": true} the recording, as in momentum.py and swings.py (for tests)."""
     out = run()
     print(out["details"])
+    print(out["drop_text"])
     if request is None:
         return None
     body = request.get_json(silent=True) or {}
@@ -460,9 +621,18 @@ def main(request: Any = None):
             record(out["shortlist"], out["prices_to"], out["source"], out["gauge_pct"])
     except Exception as exc:          # recording must never stop the message
         print(f"recording failed: {exc}")
+    try:
+        if not body.get("no_bq") and not out["late"]:
+            drop_record(out["drops"], out["drops_checked"], out["prices_to"], out["source"])
+    except Exception as exc:
+        print(f"drop recording failed: {exc}")
     if not body.get("no_telegram"):
         send_telegram(out["names"])
-    return out["names"], 200
+        try:
+            send_telegram(out["drop_text"])
+        except Exception as exc:      # form's own message has gone; the paper list must not fail the run
+            print(f"drop message failed: {exc}")
+    return out["names"] + "\n\n" + out["drop_text"], 200
 
 
 if __name__ == "__main__":
