@@ -82,6 +82,16 @@ came while the gauge was OFF, and READY lost 3.7% a trade on this exit.
   0.26-0.40 a trade, on both ticker and time halves.
 - READY names go out with the plan: sell at the peak (a GTT), sell on a
   close below halfway, and sell 10 sessions after the close used at the latest.
+- (16 Nov) A second evening message, **DROPS (paper test, do not trade)**: stocks
+  that closed 7-10% down on under 3x their usual volume with no NSE board meeting
+  from the previous session; paper buy at the close, +3% within 5 sessions, else
+  the 5th close. Tested on never-seen 2022-24 (88% touched +3%, +1.62 a trade, all
+  four halves) and on 2025-26 (75%, +0.83), each ahead of random stocks given the
+  same exit (research/README.md, drop7_5d.py). Fading, and losers average about -7%,
+  so it is recorded in `drop_signals` and scored live in the message; it goes live
+  only if the +3% rate holds near 75% after 3-4 weeks. Board meetings come from
+  NSE's bulk list (data.board_meetings); if NSE refuses, the names are marked
+  UNCHECKED.
 - Below 50% on the gauge, READY is sent as WATCH ONLY. The gauge is read from
   the latest `momentum.py` run (form's 30 sessions are too short for a 50-day
   average). If it can't be read, the list is WATCH ONLY.
