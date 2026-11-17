@@ -78,6 +78,7 @@ DROP_TARGET = 0.03                   # paper GTT at +3% ...
 DROP_DAYS = 5                        # ... on any of the next 5 sessions, else sell at the 5th close
 DROP_COST = 0.25                     # round trip, % -- as in the test
 DROP_TABLE = f"{PROJECT}.data_options.drop_signals"
+DROP_COLUMNS = ["close", "change_pct", "vol_x", "prev_session"]   # so a day with no drops still has them
 DROP_SCHEMA = (("run_date", "DATE"), ("run_timestamp", "TIMESTAMP"), ("prices_to", "DATE"), ("symbol", "STRING"),
                ("close", "FLOAT"), ("change_pct", "FLOAT"), ("vol_x", "FLOAT"), ("event_checked", "BOOL"),
                ("target", "FLOAT"), ("sell_by", "DATE"), ("source", "STRING"))
@@ -447,7 +448,7 @@ def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tup
         chg, volx = (c[-1] / c[-2] - 1) * 100, v[-1] / np.mean(v[-21:-1])
         if DROP_BAND[0] < chg <= DROP_BAND[1] and volx < DROP_MAX_VOLX:
             rows[sym] = {"close": c[-1], "change_pct": chg, "vol_x": volx, "prev_session": df.index[-2].date()}
-    d = pd.DataFrame(rows).T
+    d = pd.DataFrame.from_dict(rows, orient="index", columns=DROP_COLUMNS)
     if d.empty:
         return d, True
     if source == "nse":               # an ex-dividend drop is not a fall: judge on adjusted prices, like the test
@@ -535,7 +536,10 @@ def drop_past() -> pd.DataFrame:
         client.get_table(DROP_TABLE)
     except Exception:
         return pd.DataFrame(columns=["symbol", "prices_to"])
-    return client.query(f"SELECT DISTINCT symbol, prices_to FROM `{DROP_TABLE}`").to_dataframe()
+    # Rows, not to_dataframe(): that needs the db-dtypes package, which this image does not
+    # ship -- it is what broke the score on 17 Nov.
+    rows = client.query(f"SELECT DISTINCT symbol, prices_to FROM `{DROP_TABLE}`").result()
+    return pd.DataFrame([{"symbol": r.symbol, "prices_to": r.prices_to} for r in rows], columns=["symbol", "prices_to"])
 
 
 def drop_record(d: pd.DataFrame, checked: bool, prices_to: dt.date, source: str) -> None:
@@ -588,21 +592,28 @@ def run() -> dict:
     late = expected is not None and prices_to < expected
     if late:
         print(f"PRICES LATE: to {prices_to}, but {expected} has traded -- no BUY marks")
-    try:                              # the drop paper test must never stop form's own list
-        dd, checked = (pd.DataFrame(), True) if late else drops(bars, prices_to, source)
+    # The drop paper test must never stop form's own list. On 17 Nov it did: a day with no
+    # drops reached drop_message() outside any guard and failed the whole 19:00 run.
+    empty = pd.DataFrame(columns=DROP_COLUMNS)
+    try:
+        dd, checked = (empty, True) if late else drops(bars, prices_to, source)
     except Exception as exc:
         print(f"drops unavailable: {exc}")
-        dd, checked = pd.DataFrame(), True
+        dd, checked = empty, True
     try:
         past = drop_past()
         score = drop_score(bars, past[past.prices_to < prices_to])
     except Exception as exc:
         print(f"drop score unavailable: {exc}")
         score = None
+    try:
+        drop_text = drop_message(dd, checked, prices_to, score, late)
+    except Exception as exc:
+        print(f"drop message unavailable: {exc}")
+        drop_text = f"DROPS (paper test) | {prices_to:%d %b} close\nUnavailable this run."
     print(f"drops: {len(dd)} today ({'board meetings checked' if checked else 'UNCHECKED'}); score {score}")
     return {"details": digest(s, prices_to), "names": names_only(s, gauge, prices_to, source, expected),
-            "shortlist": s, "late": late, "drops": dd, "drops_checked": checked,
-            "drop_text": drop_message(dd, checked, prices_to, score, late),
+            "shortlist": s, "late": late, "drops": dd, "drops_checked": checked, "drop_text": drop_text,
             "prices_to": prices_to, "source": source, "gauge_pct": gauge[0] if gauge else None}
 
 
