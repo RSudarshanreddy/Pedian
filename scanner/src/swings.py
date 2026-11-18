@@ -2093,10 +2093,15 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
                            config: ScannerConfig) -> str:
     """The market gauge, then the swing candidates.
 
-    Up to LIST_SHOWN names, by Score -- the format shared with momentum.py and
-    form.py (the owner's, 2026-10-28). Score is not shown to predict; the tested
-    edge (+2.13 over random picks) is for the whole list in equal amounts.
-    Storage and the console keep the Bounce_Median order.
+    Up to LIST_SHOWN names in Bounce_Median order, the order the scan stores and
+    the ranker that won for this dip cohort (see scan_tickers). Until 2026-11-18
+    Telegram re-sorted by Score, so the list the owner saw was not the scanner's
+    ranking (an outside review). The tested edge (+2.13 over random picks) is for
+    the whole list in equal amounts.
+
+    Since 2026-11-18 the scan runs at 18:30 on the day's complete close (the
+    owner: every order goes in the pre-open), so a BUY day reads "buy at the next
+    open". The same text still says "buy now" if it is ever run during a session.
 
     A day with no names still gets a short message (2026-11-16): it used to send
     nothing, and the owner read the silence on 16 Nov as "swings did not run".
@@ -2107,8 +2112,7 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
 
     The owner's layout (2026-11-12, "more readable"): the day's state and plan
     once at the top, then one short line per stock -- name, price, its GTT on a
-    BUY day, days listed. It replaced "Stock | Score | Action". The order is
-    still Score; the number is no longer printed.
+    BUY day, days listed. It replaced "Stock | Score | Action".
 
     Plain text, no parse_mode -- see send_telegram_notification.
     """
@@ -2121,23 +2125,28 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
                 f"Run {now_ist:%H:%M} IST")
     bars = pd.to_datetime(candidates["Bar_Date"]).dt.date
     bar = bars.max()
-    when = (f"{bar:%d %b}, session in progress"
-            if bar == now_ist.date() and now_ist.time() < dt.time(15, 45) else f"close of {bar:%d %b}")
+    in_session = bar == now_ist.date() and now_ist.time() < dt.time(15, 45)
+    when = f"{bar:%d %b}, session in progress" if in_session else f"close of {bar:%d %b}"
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
     state, buy = day_state(float(candidates["Market_Breadth_Pct"].iloc[0])
                            if "Market_Breadth_Pct" in candidates else float("nan"), config)
-    ranked = candidates.sort_values("Score", ascending=False)
+    ranked = candidates      # already in Bounce_Median order (scan_tickers)
     shown = ranked.head(LIST_SHOWN)
     dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
     lines = [f"SWINGS | {bar:%d %b} | {state}"]
     if buy:
-        # "now": ICICI 5-minute bars, 2026-10-28 -- swing names bought at 12:00,
-        # 14:30 or the close did 0.4-0.5 a trade worse than at the open, on all
-        # four halves; 10:00 was -0.2 (mixed). Buy as soon as the list arrives.
+        # ICICI 5-minute bars, 2026-10-28, signal on the day's close: swing names
+        # bought at the next open did best; 10:00 was -0.2 (mixed), 12:00, 14:30
+        # or the close 0.4-0.5 a trade worse, on all four halves.
         exit_ = (f"or on {dates[0]:%d %b} if it hasn't hit." if len(dates) == 1 else
                  "or on the date on each line." if dates else f"or after {config.swing_hold_sessions} sessions.")
-        lines.append(f"Buy now, same amount each. No stop: sell at the GTT (the old high), {exit_}")
+        if in_session:
+            lines.append(f"Buy now, same amount each. No stop: sell at the GTT (the old high), {exit_}")
+        else:
+            lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. "
+                         f"No stop: sell at the GTT (the old high), {exit_}")
+            lines.append("Skip a stock if its pre-open price is already above its GTT.")
     lines.append(f"Prices: {when}{mixed} | run {now_ist:%H:%M} IST")
     lines.append("")
     for _, r in shown.iterrows():
@@ -2148,7 +2157,7 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
                 line += f", sell {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
         lines.append(line + day_tag(r.get("Listed_Days")))
     lines.append("")
-    lines.append(f"{len(shown)} of {len(ranked)} names, best Score first (Score orders; it is not a forecast).")
+    lines.append(f"{len(shown)} of {len(ranked)} names, best bounce history first (the order is not a forecast).")
     text = "\n".join(lines)
     return text if len(text) <= TELEGRAM_MAX else text[:TELEGRAM_MAX - 40] + "\n... (cut to fit Telegram)"
 

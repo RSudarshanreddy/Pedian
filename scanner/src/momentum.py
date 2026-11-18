@@ -1259,8 +1259,8 @@ def now_state_of(data: pd.DataFrame, config: ScannerConfig) -> tuple[str, float,
     """(state, % below the window high, sessions since that high, the high).
 
     state is "MOVING", "SWING" or "". Uses closes only, up to and including the
-    latest bar the scan used -- at the 09:30 run that is the session in progress,
-    so the label describes the price the owner sees when the message arrives.
+    latest bar the scan used -- at the 18:30 run (since 2026-11-18) that is the
+    day's complete close, the basis every backtest of these labels used.
     """
     close = data["Close"].to_numpy(dtype=float)
     w = close[-config.now_window:]
@@ -2058,8 +2058,8 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     # look fresher than the prices are.
     bars = pd.to_datetime(candidates["Bar_Date"]).dt.date
     bar = bars.max()
-    when = (f"{bar:%d %b}, session in progress"
-            if bar == now_ist.date() and now_ist.time() < dt.time(15, 45) else f"close of {bar:%d %b}")
+    in_session = bar == now_ist.date() and now_ist.time() < dt.time(15, 45)
+    when = f"{bar:%d %b}, session in progress" if in_session else f"close of {bar:%d %b}"
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
     breadth = (float(candidates["Market_Breadth_Pct"].iloc[0])
@@ -2077,12 +2077,14 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
     lines = [f"MOVING | {bar:%d %b} | {state}"]
     if buy and len(shown):
-        # 14:30: ICICI 5-minute bars, 2026-10-28 -- MOVING names bought at 14:30
-        # did +0.29 a trade better than at the open, and +0.42 at the close,
-        # on all four halves; they tend to dip during the day.
+        # 14:30: ICICI 5-minute bars, 2026-10-28, signal on the day's close --
+        # MOVING names bought at 14:30 the next day did +0.29 a trade better than
+        # at the open, and +0.42 at the close, on all four halves; they tend to dip
+        # during the day. Run at 18:30 (2026-11-18), the 14:30 is tomorrow's.
         exit_ = (f"sell all on {dates[0]:%d %b}." if len(dates) == 1 else
                  "sell on the date on each line." if dates else f"sell after {config.moving_hold_sessions} sessions.")
-        lines.append(f"Buy after 14:30, same amount each. No GTT: {exit_}")
+        lines.append(f"Buy {'' if in_session else 'tomorrow '}after 14:30 (not at the open), same amount each. "
+                     f"No GTT: {exit_}")
     lines.append(f"Prices: {when}{mixed} | run {now_ist:%H:%M} IST")
     lines.append("")
     if moving.empty:
@@ -2467,11 +2469,14 @@ def run_momentum(request: Any = None) -> Optional[tuple[str, int]]:
 def main(request: Any = None) -> Optional[tuple[str, int]]:
     """Entry point: the momentum scan, then -- over HTTP only -- the swing scan.
 
-    swings.py rides on this service's 09:30 call because the owner keeps three
-    scheduler jobs (2026-10-28). The call was at 10:00 until 12 Nov 2026; the owner
-    moved it earlier then. Not before 09:15: Yahoo lacks the previous session for
-    much of the market until trading starts, so a pre-open run would read stale
-    bars (form's 08:45 Yahoo fallback had prices only to 9 Nov on 12 Nov).
+    swings.py rides on this service's 18:30 call because the owner keeps three
+    scheduler jobs (2026-10-28). The call was at 10:00 until 12 Nov 2026 and at
+    09:30 until 18 Nov. Morning runs read damaged bars: on every non-Monday
+    morning from 27 Oct to 18 Nov Yahoo had the PREVIOUS session for only 27-37%
+    of stocks, so ~70% were scanned with yesterday missing (one-day moves spanning
+    two days, the high and 5-session tests shifted). Evening runs were complete. So
+    the owner moved it to 18:30 (2026-11-18): the day's complete close -- what every
+    backtest used -- and every order goes in the next morning's pre-open.
 
     The two stay separate scanners: their own rules, message and BigQuery table;
     only the trigger is shared. Both read the same request body, so
