@@ -331,22 +331,9 @@ def sell_by(prices_to: dt.date) -> dt.date:
     return np.busday_offset(np.datetime64(prices_to, "D"), HOLD_SESSIONS, roll="forward").astype(dt.date)
 
 
-def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: dt.date, source: str,
-               expected: dt.date | None = None) -> str:
-    """The Telegram message, laid out like momentum.py's and swings.py's (the owner's,
-    2026-11-12, "more readable"): the day's state and plan once at the top, then one
-    short line per READY stock -- price, GTT and exit line on a BUY day, days listed.
-    It replaced "Stock | Score | Action". The order is still form's own score (leg
-    size x share of up days); the number is no longer printed.
-
-    `expected` is the newest session already traded (expected_session). Prices that
-    end before it are late -- NSE refused the cloud and Yahoo lagged -- and a READY
-    judged on them is a different list, so nothing is marked BUY."""
-    late = expected is not None and prices_to < expected
+def day_state(gauge: tuple[float, dt.date] | None, prices_to: dt.date, late: bool) -> tuple[bool, str]:
+    """Whether the day is a BUY day, and the header's words for it -- shared by FORM and DROPS."""
     age = (dt.datetime.now(IST).date() - gauge[1]).days if gauge is not None else None
-    notes = []
-    if late:
-        notes.append(f"Prices are late: {expected:%d %b} has traded but is missing.")
     if gauge is None:
         # Conservative: the gauge comes from another service's table, so "unknown" is
         # a real state here (e.g. before momentum.py's first run that stores it).
@@ -359,7 +346,25 @@ def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: 
         pct, day = gauge
         buy = pct >= GAUGE_MIN and not late
         market = f"market {pct:.0f}%" + (f" on {day:%d %b}" if day != prices_to else "")
-    state = f"BUY DAY ({market})" if buy else f"WATCH ONLY ({market}), no buys"
+    return buy, (f"BUY DAY ({market})" if buy else f"WATCH ONLY ({market}), no buys")
+
+
+def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: dt.date, source: str,
+               expected: dt.date | None = None) -> str:
+    """The Telegram message, laid out like momentum.py's and swings.py's (the owner's,
+    2026-11-12, "more readable"): the day's state and plan once at the top, then one
+    short line per READY stock -- price, GTT and exit line on a BUY day, days listed.
+    It replaced "Stock | Score | Action". The order is still form's own score (leg
+    size x share of up days); the number is no longer printed.
+
+    `expected` is the newest session already traded (expected_session). Prices that
+    end before it are late -- NSE refused the cloud and Yahoo lagged -- and a READY
+    judged on them is a different list, so nothing is marked BUY."""
+    late = expected is not None and prices_to < expected
+    notes = []
+    if late:
+        notes.append(f"Prices are late: {expected:%d %b} has traded but is missing.")
+    buy, state = day_state(gauge, prices_to, late)
     lines = [f"FORM | {prices_to:%d %b} close | {state}"]
     if buy and len(s):
         # "at the open": ICICI 5-minute bars, 2026-10-28 -- form names bought at
@@ -424,17 +429,18 @@ def record(s: pd.DataFrame, prices_to: dt.date, source: str, gauge_pct: float | 
 
 
 def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tuple[pd.DataFrame, bool]:
-    """The day's drop signals -- a PAPER test, not a list to trade (owner, 2026-11-16).
+    """The day's drop signals (owner, 2026-11-16; traded live since 19 Nov, the owner's call,
+    under the Pedian Trading Plan: BUY days only, AMO at the next open, GTT +3%).
 
     Rule, fixed before testing: a stock that closed 7-10% down on the day, on under 3x its
     usual volume, with no NSE board meeting (results, fund raising, dividend...) from the
-    previous session to the day. Paper buy at the day's close; paper GTT +3% on any of the
-    next 5 sessions, else sell at the 5th close. Tested (research/README.md, drop7_5d.py) on
-    never-seen 2022-24 and again on 2025-26, each against random stocks given the same exit:
-        2022-24  854 trades  88% touched +3%  +1.62 a trade  lead +0.47  all four halves
-        2025-26  697 trades  75% touched +3%  +0.83 a trade  lead +0.39
-    Fading (the 1-day version fell from +1.28 to +0.20), and an average loser is about -7%
-    (worst -38.6%), so it is paper-traded first: live only if the touch rate holds ~75%.
+    previous session to the day. Tested (research/README.md) on never-seen 2022-24 and again
+    on 2025-26, each against random stocks given the same exit (+3% within 5 sessions, else
+    the 5th close):
+        bought at the day's close (drop7_5d.py)   2022-24 +1.62, 88% touched  2025-26 +0.83, 75%
+        bought at the next open (drop_open.py)    2022-24 +1.40, 86% won      2025-26 +0.47, 77%
+    Fading, and an average loser is about -7% (worst -38.6%); the message keeps a running
+    score on the next-open convention so the hit rate can be watched live.
 
     Returns the signals and whether the board-meeting check ran (False: NSE refused it, so
     the names are listed unchecked)."""
@@ -468,9 +474,11 @@ def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tup
 
 
 def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
-    """Live paper results of earlier drop signals, from the same bars: each bought at its day's
-    close, sold at +3% (at the open if it opened above) within DROP_DAYS sessions, else at the
-    last of them. Trades still inside their 5 sessions are counted as open."""
+    """Live results of earlier drop signals, from the same bars, as they are traded: each
+    bought at the NEXT open, sold at +3% of that price from the entry day on (at the open if
+    a later day opens above), within DROP_DAYS sessions, else at the last of them -- the
+    yardstick drop_open.py tested (2025-26: 77% won). Trades still inside their 5 sessions,
+    or not yet bought, are counted as open."""
     done, hits, rets, open_ = 0, 0, [], 0
     for r in past.itertuples():
         df = bars.get(r.symbol)
@@ -480,10 +488,15 @@ def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
         if r.prices_to not in dates:
             continue
         k = dates.index(r.prices_to)
-        entry, target, after = df.Close.iloc[k], df.Close.iloc[k] * (1 + DROP_TARGET), df.iloc[k + 1:k + 1 + DROP_DAYS]
+        after = df.iloc[k + 1:k + 1 + DROP_DAYS]           # the entry day and the 4 after it
+        if after.empty:
+            open_ += 1
+            continue
+        entry = after.Open.iloc[0]
+        target = entry * (1 + DROP_TARGET)
         out = None
-        for _, b in after.iterrows():
-            if b.Open >= target:
+        for i, (_, b) in enumerate(after.iterrows()):
+            if i > 0 and b.Open >= target:
                 out = b.Open
             elif b.High >= target:
                 out = target
@@ -500,27 +513,32 @@ def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
     return {"closed": done, "hit": hits, "avg": float(np.mean(rets)) if rets else None, "open": open_}
 
 
-def drop_message(d: pd.DataFrame, checked: bool, prices_to: dt.date, score: dict | None, late: bool) -> str:
-    lines = [f"DROPS (paper test, do not trade) | {prices_to:%d %b} close",
-             "Fell 7-10% today, no board meeting, normal volume. Paper buy at the close; sell at +3% "
-             "within 5 days, else on day 5."]
+def drop_message(d: pd.DataFrame, checked: bool, prices_to: dt.date, score: dict | None, late: bool,
+                 buy: bool, state: str) -> str:
+    """Laid out like the other three: the day's state and plan once, then one line a stock.
+    `buy`/`state` come from day_state(), so DROPS follows the same gauge as FORM."""
+    lines = [f"DROPS | {prices_to:%d %b} close | {state}"]
+    if buy and not d.empty:
+        lines.append("Fell 7-10% today, no board meeting, normal volume. Buy at the next open (9:00-9:08 "
+                     "pre-open), same amount each. GTT sell at your fill + 3%.")
     if score is None:
-        lines.append("Score so far: unavailable this run.")
+        lines.append("Record: unavailable this run.")
     elif score["closed"]:
-        lines.append(f"Score so far: {score['closed']} closed, {score['hit']} hit +3% ({score['hit'] / score['closed']:.0%}), "
-                     f"{score['avg']:+.1f}% a trade; {score['open']} still open. Go live only if this holds near 75%.")
+        lines.append(f"Record (next-open buys): {score['closed']} closed, {score['hit']} hit +3% "
+                     f"({score['hit'] / score['closed']:.0%}), {score['avg']:+.1f}% a trade; {score['open']} open. "
+                     "Tested: about 77%.")
     else:
-        lines.append(f"Score so far: no closed paper trades yet; {score['open']} open. Go live only if +3% hits hold near 75%.")
+        lines.append(f"Record (next-open buys): none closed yet; {score['open']} open. Tested: about 77% hit +3%.")
     if late:
         lines.append("Prices are late -- no new drops recorded today.")
     elif not checked:
         lines.append("Board meetings could not be checked today (NSE refused): names below are UNCHECKED.")
+    lines.append(f"Prices: close of {prices_to:%d %b} | run {dt.datetime.now(IST):%H:%M} IST")
     lines.append("")
     if late or d.empty:
         lines.append("No new drops today.")
     for sym, r in d.sort_values("change_pct").iterrows():
-        lines.append(f"{sym} {float(r.close):,.0f} ({float(r.change_pct):+.1f}%) -> +3% at "
-                     f"{float(r.close) * (1 + DROP_TARGET):,.0f}, else sell {drop_sell_by(prices_to):%d %b}")
+        lines.append(f"{sym} {float(r.close):,.0f} ({float(r.change_pct):+.1f}% today)")
     return "\n".join(lines)
 
 
@@ -607,7 +625,7 @@ def run() -> dict:
         print(f"drop score unavailable: {exc}")
         score = None
     try:
-        drop_text = drop_message(dd, checked, prices_to, score, late)
+        drop_text = drop_message(dd, checked, prices_to, score, late, *day_state(gauge, prices_to, late))
     except Exception as exc:
         print(f"drop message unavailable: {exc}")
         drop_text = f"DROPS (paper test) | {prices_to:%d %b} close\nUnavailable this run."
