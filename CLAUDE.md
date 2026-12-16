@@ -11,8 +11,9 @@ before changing code.
   push only when the owner asks.
 - **No new files** in the repo (owner, 27 Oct 2026). Put new logic in the file that uses it.
   Throwaway analysis scripts go in the session scratchpad. This CLAUDE.md is the one agreed exception.
-- **Scanner rules are frozen until the 16 Dec 2026 review.** Bug fixes only; any deploy needs the
-  owner's OK. New ideas are written down as tests for the review, not tried live.
+- **Scanner rules are frozen until the 16 Jan 2027 review** (owner, 17 Dec, after the 16 Dec review
+  and its fixes; MOVING stays as it is). Bug fixes only; any deploy needs the owner's OK. New ideas
+  are written down as tests for the review, not tried live.
 - **Kite:** read-only by default and light use (a few calls per session). Place, change or cancel
   orders only when the owner asks, with `approval_method=browser`. The owner places AMOs and GTTs
   in the app; Claude checks them in Kite afterwards.
@@ -88,7 +89,8 @@ update the booked total and the "Still open" list under the table.
 - **Owner changes** (raised GTTs, sales by hand, splits): show the trade-off once, without scolding.
   Ask why, then log it as "owner raise" or "owner choice" with their reason.
 - **Never cite "your rule"** or the owner's philosophy to justify a sale or a loss.
-- **The 16 Dec review grades three things separately:**
+- **Each review grades three things separately** (16 Dec done; next 16 Jan 2027, its measures and
+  pass marks in the doc's "Review, 16 Jan" tab):
   - Our trade log, scored at the plan's exit levels.
   - The scanner itself: every name each list marked as a buy, bought or not.
   - The owner's changes, as their own "+₹ / −₹" line.
@@ -106,3 +108,5 @@ update the booked total and the "Still open" list under the table.
   - Add rows with `insert` at `side: "end"` of the table.
 - The booked total and "Still open" paragraph sits under the table. The Review section holds the
   16 Dec pass marks.
+- Other tabs: "Scanner review" (body `ef1cf387-6a42`, the 16 Dec end-to-end review) and
+  "Review, 16 Jan" (body `35877ac8-de53`: fixes, open gaps, the 16 Jan measures and pass marks).
