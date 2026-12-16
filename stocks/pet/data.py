@@ -71,9 +71,11 @@ def nse_session() -> requests.Session:
 def board_meetings(since: dt.date, until: dt.date) -> dict[str, set[dt.date]] | None:
     """Every NSE company's board meetings dated `since`..`until` -- results, fund raising,
     dividends and the rest -- from NSE's bulk list (one call for every company), as symbol ->
-    dates. None if NSE refuses after the retries."""
+    dates. None if NSE refuses after the retries -- the full REFUSED_WAITS, as for the price
+    files: with only the first two (10s, 30s) NSE's refusal lasted out the retries on 24-25 Nov
+    and 14-16 Dec, and the day's drops went out unchecked."""
     session = nse_session()
-    for wait in (*REFUSED_WAITS[:2], None):
+    for wait in (*REFUSED_WAITS, None):
         try:
             r = session.get(BOARD_MEETINGS_URL.format(since, until), timeout=60)
             r.raise_for_status()

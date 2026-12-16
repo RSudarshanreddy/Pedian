@@ -82,6 +82,14 @@ DROP_COLUMNS = ["close", "change_pct", "vol_x", "prev_session"]   # so a day wit
 DROP_SCHEMA = (("run_date", "DATE"), ("run_timestamp", "TIMESTAMP"), ("prices_to", "DATE"), ("symbol", "STRING"),
                ("close", "FLOAT"), ("change_pct", "FLOAT"), ("vol_x", "FLOAT"), ("event_checked", "BOOL"),
                ("target", "FLOAT"), ("sell_by", "DATE"), ("source", "STRING"))
+# NSE's board-meeting list, kept from every run that gets it, so a run NSE refuses can still
+# check (owner, 17 Dec 2026, from the 16 Dec review: refused on 5 of the first 13 drop days).
+MEETINGS_TABLE = f"{PROJECT}.data_options.board_meetings"
+MEETINGS_SCHEMA = (("symbol", "STRING"), ("meeting_date", "DATE"), ("fetched_on", "DATE"), ("fetched_at", "TIMESTAMP"))
+MEETINGS_AHEAD = 45                  # days of announced meetings each fetch keeps
+MEETINGS_FRESH = 2                   # weekdays: companies must announce a board meeting at least two working
+                                     # days ahead (SEBI LODR reg. 29), so a list this recent holds the day's
+                                     # meetings even if it was fetched before some of them were announced
 
 
 def analyse(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, v: np.ndarray) -> dict:
@@ -308,6 +316,19 @@ def market_gauge() -> tuple[float, dt.date] | None:
     return (float(rows[0].pct), rows[0].day) if rows else None
 
 
+def gauge_5_back() -> float | None:
+    """The gauge 5 sessions before momentum's latest bar (the day's highest reading, as
+    the evening routine reads it), for the direction DROPS needs on a WATCH day. None
+    when momentum has not stored 6 sessions in the last 30 days."""
+    from google.cloud import bigquery
+    rows = list(bigquery.Client(project=PROJECT).query(f"""
+        SELECT Bar_Date, MAX(Market_Breadth_Pct) AS v FROM `{PROJECT}.data_options.momentum`
+        WHERE Market_Breadth_Pct IS NOT NULL
+          AND Bar_Date >= DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 30 DAY)
+        GROUP BY Bar_Date ORDER BY Bar_Date DESC LIMIT 6""").result())
+    return float(rows[5].v) if len(rows) == 6 else None
+
+
 def expected_session() -> dt.date | None:
     """The newest session the market has certainly traded and closed: the bar date of
     momentum.py's latest run (it runs at 09:30 on the day's own bar) -- today's run once
@@ -347,6 +368,31 @@ def day_state(gauge: tuple[float, dt.date] | None, prices_to: dt.date, late: boo
         buy = pct >= GAUGE_MIN and not late
         market = f"market {pct:.0f}%" + (f" on {day:%d %b}" if day != prices_to else "")
     return buy, (f"BUY DAY ({market})" if buy else f"WATCH ONLY ({market}), no buys")
+
+
+def drop_day_state(gauge: tuple[float, dt.date] | None, prices_to: dt.date, late: bool,
+                   back5: float | None = None) -> tuple[bool, str]:
+    """DROPS buys on WATCH days too (owner, 17 Dec 2026, from the 16 Dec review): over five years
+    its WATCH-day picks beat its BUY-day picks in both halves -- +3% within 10 sessions 93% / 84%
+    against 82% / 77%, +0.540 / +0.120 a session held against +0.144 / +0.032, and fewer stuck
+    60+ sessions (2% / 4% against 6% / 10%). A fall on a weak day is mostly market selling.
+    FORM, SWINGS and MOVING still buy on BUY days only.
+
+    Narrowed the same night: on a WATCH day only while the gauge FALLS (below its value 5
+    sessions earlier). WATCH-day DROPS on a rising gauge scored -30.0 / -26.6 race points
+    (+5% first minus -5% first) against +28.0 / +5.8 on a falling one. Unknown direction
+    or a stale gauge fails closed: no WATCH-day buy."""
+    buy, state = day_state(gauge, prices_to, late)
+    if buy or late:
+        return buy, state
+    fresh = gauge is not None and (dt.datetime.now(IST).date() - gauge[1]).days <= GAUGE_MAX_AGE_DAYS
+    if fresh and back5 is not None and gauge[0] < back5:
+        return True, (f"WATCH DAY (market {gauge[0]:.0f}%, down from {back5:.0f}% 5 sessions ago): "
+                      "DROPS still buy, the other lists don't")
+    if fresh and back5 is not None:
+        return False, (f"WATCH ONLY (market {gauge[0]:.0f}%, up from {back5:.0f}% 5 sessions ago), no buys: "
+                       "DROPS buys on a WATCH day only while the gauge falls")
+    return False, state
 
 
 def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: dt.date, source: str,
@@ -428,9 +474,11 @@ def record(s: pd.DataFrame, prices_to: dt.date, source: str, gauge_pct: float | 
     print(f"recorded {len(rows)} rows in {BQ_TABLE} for {now.date()} {slot}")
 
 
-def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tuple[pd.DataFrame, bool]:
+def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str,
+          meetings: dict[str, set[dt.date]] | None) -> pd.DataFrame:
     """The day's drop signals (owner, 2026-11-16; traded live since 19 Nov, the owner's call,
-    under the Pedian Trading Plan: BUY days only, AMO at the next open, GTT +3%).
+    under the Pedian Trading Plan: AMO at the next open, GTT +3%; BUY days only until 17 Dec,
+    every day since -- see drop_day_state()).
 
     Rule, fixed before testing: a stock that closed 7-10% down on the day, on under 3x its
     usual volume, with no NSE board meeting (results, fund raising, dividend...) from the
@@ -442,8 +490,8 @@ def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tup
     Fading, and an average loser is about -7% (worst -38.6%); the message keeps a running
     score on the next-open convention so the hit rate can be watched live.
 
-    Returns the signals and whether the board-meeting check ran (False: NSE refused it, so
-    the names are listed unchecked)."""
+    `meetings` is NSE's board-meeting list from board_meetings_today() -- None when there is
+    none at all, and the names then go out unfiltered."""
     rows = {}
     for sym, df in bars.items():
         if len(df) < 21 or df.index[-1].date() != prices_to:
@@ -456,7 +504,7 @@ def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tup
             rows[sym] = {"close": c[-1], "change_pct": chg, "vol_x": volx, "prev_session": df.index[-2].date()}
     d = pd.DataFrame.from_dict(rows, orient="index", columns=DROP_COLUMNS)
     if d.empty:
-        return d, True
+        return d
     if source == "nse":               # an ex-dividend drop is not a fall: judge on adjusted prices, like the test
         try:
             adj = data.dividend_adjusted({s: bars[s] for s in d.index})
@@ -464,13 +512,83 @@ def drops(bars: dict[str, pd.DataFrame], prices_to: dt.date, source: str) -> tup
             d = d.loc[keep]
         except Exception as exc:
             print(f"drops: dividend check unavailable ({exc})")
-    meetings = data.board_meetings(prices_to - dt.timedelta(days=7), prices_to)
     if meetings is None:
-        return d, False
+        return d
     hit = [s for s in d.index if any(d.at[s, "prev_session"] <= m <= prices_to for m in meetings.get(s, ()))]
     if hit:
         print(f"drops: left out for a board meeting: {', '.join(hit)}")
-    return d.drop(index=hit), True
+    return d.drop(index=hit)
+
+
+def board_meetings_today(prices_to: dt.date) -> dict:
+    """NSE's board meetings for the drop check: "list" (symbol -> dates, or None), "checked"
+    (whether the list covers the day), "note" (a line for the message when NSE refused) and
+    "live"/"window" (a fresh list, for meetings_record() to keep).
+
+    Fetched every run, drops or not, a week back to MEETINGS_AHEAD days forward, so each list
+    NSE gives also holds the meetings already announced. When NSE refuses, the last list kept
+    is used: checked if it is at most MEETINGS_FRESH weekdays older than the day, else still
+    applied (it removes the meetings it knows) but the names are marked unchecked."""
+    since, until = prices_to - dt.timedelta(days=7), prices_to + dt.timedelta(days=MEETINGS_AHEAD)
+    live = data.board_meetings(since, until)
+    if live:                          # an empty answer is not a list: there are always meetings ahead
+        return {"list": live, "checked": True, "note": "", "live": live, "window": (since, until)}
+    try:
+        stored, fetched_on = meetings_stored(since, prices_to)
+    except Exception as exc:
+        print(f"stored board meetings unavailable: {exc}")
+        stored, fetched_on = None, None
+    if stored is None:
+        return {"list": None, "checked": False, "live": None, "window": (since, until),
+                "note": "Board meetings could not be checked today (NSE refused, no list kept): "
+                        "names below are UNCHECKED."}
+    oldest = np.busday_offset(np.datetime64(prices_to, "D"), -MEETINGS_FRESH, roll="backward").astype(dt.date)
+    if fetched_on >= oldest:
+        note = f"Board meetings: NSE refused today; checked against its list kept on {fetched_on:%d %b}."
+    else:
+        note = (f"Board meetings: NSE refused today and its last list kept is from {fetched_on:%d %b}, too old "
+                "for meetings announced since: names below are UNCHECKED.")
+    print(note)
+    return {"list": stored, "checked": fetched_on >= oldest, "note": note, "live": None, "window": (since, until)}
+
+
+def meetings_stored(since: dt.date, until: dt.date) -> tuple[dict[str, set[dt.date]] | None, dt.date | None]:
+    """The kept board meetings dated `since`..`until`, and the day the newest list was fetched."""
+    from google.cloud import bigquery
+    client = bigquery.Client(project=PROJECT)
+    newest = list(client.query(f"SELECT MAX(fetched_on) AS d FROM `{MEETINGS_TABLE}`").result())[0].d
+    if newest is None:
+        return None, None
+    rows = client.query(
+        f"SELECT DISTINCT symbol, meeting_date FROM `{MEETINGS_TABLE}` WHERE meeting_date BETWEEN @a AND @b",
+        job_config=bigquery.QueryJobConfig(query_parameters=[
+            bigquery.ScalarQueryParameter("a", "DATE", since),
+            bigquery.ScalarQueryParameter("b", "DATE", until)])).result()
+    out: dict[str, set[dt.date]] = {}
+    for r in rows:
+        out.setdefault(r.symbol, set()).add(r.meeting_date)
+    return out, newest
+
+
+def meetings_record(meet: dict) -> None:
+    """Keep a fresh list in place of the kept one over its window: load the new rows first,
+    then delete the older rows in that window, so a failed load leaves the old list whole."""
+    from google.cloud import bigquery
+    client = bigquery.Client(project=PROJECT)
+    schema = [bigquery.SchemaField(n, t) for n, t in MEETINGS_SCHEMA]
+    client.create_table(bigquery.Table(MEETINGS_TABLE, schema=schema), exists_ok=True)
+    since, until = meet["window"]
+    now = dt.datetime.now(IST)
+    rows = [{"symbol": s, "meeting_date": m.isoformat(), "fetched_on": now.date().isoformat(),
+             "fetched_at": now.isoformat()} for s, ms in meet["live"].items() for m in sorted(ms)]
+    client.load_table_from_json(rows, MEETINGS_TABLE, job_config=bigquery.LoadJobConfig(
+        schema=schema, write_disposition="WRITE_APPEND")).result()
+    client.query(f"DELETE FROM `{MEETINGS_TABLE}` WHERE meeting_date BETWEEN @a AND @b AND fetched_at < @t",
+                 job_config=bigquery.QueryJobConfig(query_parameters=[
+                     bigquery.ScalarQueryParameter("a", "DATE", since),
+                     bigquery.ScalarQueryParameter("b", "DATE", until),
+                     bigquery.ScalarQueryParameter("t", "TIMESTAMP", now)])).result()
+    print(f"kept {len(rows)} board meetings ({since} to {until}) in {MEETINGS_TABLE}")
 
 
 def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
@@ -513,7 +631,7 @@ def drop_score(bars: dict[str, pd.DataFrame], past: pd.DataFrame) -> dict:
     return {"closed": done, "hit": hits, "avg": float(np.mean(rets)) if rets else None, "open": open_}
 
 
-def drop_message(d: pd.DataFrame, checked: bool, prices_to: dt.date, score: dict | None, late: bool,
+def drop_message(d: pd.DataFrame, note: str, prices_to: dt.date, score: dict | None, late: bool,
                  buy: bool, state: str) -> str:
     """Laid out like the other three: the day's state and plan once, then one line a stock.
     `buy`/`state` come from day_state(), so DROPS follows the same gauge as FORM."""
@@ -531,8 +649,8 @@ def drop_message(d: pd.DataFrame, checked: bool, prices_to: dt.date, score: dict
         lines.append(f"Record (next-open buys): none closed yet; {score['open']} open. Tested: about 77% hit +3%.")
     if late:
         lines.append("Prices are late -- no new drops recorded today.")
-    elif not checked:
-        lines.append("Board meetings could not be checked today (NSE refused): names below are UNCHECKED.")
+    elif note and not d.empty:
+        lines.append(note)
     lines.append(f"Prices: close of {prices_to:%d %b} | run {dt.datetime.now(IST):%H:%M} IST")
     lines.append("")
     if late or d.empty:
@@ -603,6 +721,12 @@ def run() -> dict:
         gauge = None
     print(f"market gauge: {gauge}")
     try:
+        back5 = gauge_5_back()
+    except Exception as exc:
+        print(f"gauge 5 sessions back unavailable: {exc}")
+        back5 = None
+    print(f"market gauge 5 sessions back: {back5}")
+    try:
         expected = expected_session()
     except Exception as exc:
         print(f"expected session unavailable: {exc}")
@@ -613,11 +737,15 @@ def run() -> dict:
     # The drop paper test must never stop form's own list. On 17 Nov it did: a day with no
     # drops reached drop_message() outside any guard and failed the whole 19:00 run.
     empty = pd.DataFrame(columns=DROP_COLUMNS)
+    meet = {"list": None, "checked": True, "note": "", "live": None, "window": None}
     try:
-        dd, checked = (empty, True) if late else drops(bars, prices_to, source)
+        if not late:
+            meet = board_meetings_today(prices_to)
+        dd = empty if late else drops(bars, prices_to, source, meet["list"])
     except Exception as exc:
         print(f"drops unavailable: {exc}")
-        dd, checked = empty, True
+        dd = empty
+    checked = dd.empty or meet["checked"]
     try:
         past = drop_past()
         score = drop_score(bars, past[past.prices_to < prices_to])
@@ -625,13 +753,14 @@ def run() -> dict:
         print(f"drop score unavailable: {exc}")
         score = None
     try:
-        drop_text = drop_message(dd, checked, prices_to, score, late, *day_state(gauge, prices_to, late))
+        drop_text = drop_message(dd, meet["note"], prices_to, score, late, *drop_day_state(gauge, prices_to, late, back5))
     except Exception as exc:
         print(f"drop message unavailable: {exc}")
         drop_text = f"DROPS (paper test) | {prices_to:%d %b} close\nUnavailable this run."
     print(f"drops: {len(dd)} today ({'board meetings checked' if checked else 'UNCHECKED'}); score {score}")
     return {"details": digest(s, prices_to), "names": names_only(s, gauge, prices_to, source, expected),
             "shortlist": s, "late": late, "drops": dd, "drops_checked": checked, "drop_text": drop_text,
+            "meetings": meet,
             "prices_to": prices_to, "source": source, "gauge_pct": gauge[0] if gauge else None}
 
 
@@ -655,6 +784,11 @@ def main(request: Any = None):
             drop_record(out["drops"], out["drops_checked"], out["prices_to"], out["source"])
     except Exception as exc:
         print(f"drop recording failed: {exc}")
+    try:
+        if not body.get("no_bq") and out["meetings"]["live"]:
+            meetings_record(out["meetings"])
+    except Exception as exc:
+        print(f"board meetings not kept: {exc}")
     if not body.get("no_telegram"):
         send_telegram(out["names"])
         try:

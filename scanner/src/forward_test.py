@@ -64,6 +64,19 @@ ADDED 2026-10-28 (outside review: "the scorekeeper grades every pick" was not tr
     Plan_* is filled once the plan has finished -- read it from the
     Horizon_Days = 30 rows, which are written last.
 
+ADDED 2026-12-17 (owner, after the 16 Dec review, whose grades had to be rebuilt by hand)
+  - drop_signals is graded too (DROPS; earliest run per symbol and session; the
+    gauge is read from momentum's Market_Breadth_Pct for that session).
+  - The review's own measures, on every horizon row, from the price you could buy
+    at (Entry_Open): Live_Target_Hit -- did the day's high reach the list's live
+    target (+3% DROPS/FORM/SWINGS, +5% MOVING) -- and Race, which came first,
+    +5% or -5% (a day touching both counts as -5% first). So every list has a
+    grade at 10 sessions instead of waiting for the 30-session row.
+  - Now_State is carried over, so MOVING's BUY names can be picked out.
+  - regrade_since rewrites the rows of signals from that date on, to fill the
+    new columns for signals graded before they existed.
+  - --grades prints the review's table from the stored rows.
+
 WHAT IT DELIBERATELY DOES NOT DO
   Model an exit. Stop_Hit and Target_Hit are recorded as facts about the price
   path -- did it touch that level, and on which session -- not as a simulated
@@ -150,7 +163,18 @@ OUTCOME_SCHEMA = [
     bigquery.SchemaField("Plan_Exit_Date", "DATE"),
     bigquery.SchemaField("Plan_Exit_Reason", "STRING"),
     bigquery.SchemaField("Plan_Return_Pct", "FLOAT64"),
+    # --- added 2026-12-17: the review's measures, from Entry_Open ---
+    bigquery.SchemaField("Now_State", "STRING"),
+    bigquery.SchemaField("Live_Target_Pct", "FLOAT64"),
+    bigquery.SchemaField("Live_Target_Hit", "BOOL"),
+    bigquery.SchemaField("Sessions_To_Live_Target", "INT64"),
+    bigquery.SchemaField("Race", "STRING"),
 ]
+
+# Each list's live target, % above the price bought at (CLAUDE.md "filled": DROPS and
+# FORM +3%, SWINGS +3% on its first half, MOVING +5%).
+LIVE_TARGET_PCT = {"drop_signals": 3.0, "form_signals": 3.0, "swings": 3.0, "momentum": 5.0}
+RACE_PCT = 5.0
 
 FORM_HOLD_SESSIONS = 10      # form.py's HOLD_SESSIONS
 
@@ -167,13 +191,14 @@ def load_pending_signals(client: bigquery.Client, project: str, dataset: str,
     """
     outcome_ref = f"{project}.{dataset}.{OUTCOME_TABLE_ID}"
     is_form = table == "form_signals"
-    key_t, key_b = ("CONCAT(s.symbol, '.NS')", "s.prices_to") if is_form else ("s.Ticker", "s.Bar_Date")
+    is_drop = table == "drop_signals"
+    key_t, key_b = ("CONCAT(s.symbol, '.NS')", "s.prices_to") if (is_form or is_drop) else ("s.Ticker", "s.Bar_Date")
     try:
         has_source = any(f.name == "Source" for f in client.get_table(outcome_ref).schema)
         src = "Source" if has_source else "CAST(NULL AS STRING)"
         # Rows from before Source existed count as done for momentum/swings (they
         # were graded then, just unlabelled) but not for form, which was never graded.
-        src_cond = f"done.src = '{table}'" if is_form else f"(done.src = '{table}' OR done.src IS NULL)"
+        src_cond = f"done.src = '{table}'" if (is_form or is_drop) else f"(done.src = '{table}' OR done.src IS NULL)"
         already = f"""
         LEFT JOIN (
           SELECT Ticker t, Bar_Date b, {src} src FROM `{outcome_ref}`
@@ -185,6 +210,32 @@ def load_pending_signals(client: bigquery.Client, project: str, dataset: str,
         already, where_done = "", ""
 
     existing = {f.name for f in client.get_table(f"{project}.{dataset}.{table}").schema}
+    if is_drop:
+        nulls = ", ".join(f"CAST(NULL AS {t}) AS {a}" for a, t in (
+            ("Setup_Type", "STRING"), ("Score", "FLOAT64"), ("Expected_Move", "FLOAT64"),
+            ("Avg_Volatility", "FLOAT64"), ("Tail_Drawdown_Pct", "FLOAT64"), ("Spike_Ratio", "FLOAT64"),
+            ("Max_Drawdown_1Y_Pct", "FLOAT64"), ("Traded_Value_Cr", "FLOAT64"), ("Risk_Pct", "FLOAT64"),
+            ("Stop_Loss", "FLOAT64"), ("Plan_Sell_By", "DATE"), ("Now_State", "STRING"),
+            ("Day1", "BOOL"), ("Plan_Exit_Below", "FLOAT64")))
+        sql = f"""
+        WITH ranked AS (
+          SELECT s.*, ROW_NUMBER() OVER (PARTITION BY s.symbol, s.prices_to ORDER BY s.run_timestamp) rn
+          FROM `{project}.{dataset}.{table}` s
+          {already}
+          WHERE TRUE {where_done}
+        ),
+        gauge AS (
+          SELECT Bar_Date, MAX(Market_Breadth_Pct) g FROM `{project}.{dataset}.momentum` GROUP BY Bar_Date
+        )
+        SELECT CONCAT(symbol, '.NS') AS Ticker, prices_to AS Bar_Date, 'DROP' AS Action, {nulls},
+               close AS Signal_Price, target AS Typical_Move_Price, run_timestamp AS Run_Timestamp,
+               gauge.g AS Gauge_Pct, target AS Plan_Target
+        FROM ranked LEFT JOIN gauge ON gauge.Bar_Date = ranked.prices_to
+        WHERE rn = 1
+        ORDER BY prices_to
+        {f'LIMIT {limit}' if limit else ''}
+        """
+        return client.query(sql).to_dataframe()
     if is_form:
         nulls = ", ".join(f"CAST(NULL AS {t}) AS {a}" for a, t in (
             ("Setup_Type", "STRING"), ("Score", "FLOAT64"), ("Expected_Move", "FLOAT64"),
@@ -415,12 +466,26 @@ def evaluate_signal(row: Any, frame: pd.DataFrame,
     stop = float(row.Stop_Loss) if pd.notna(row.Stop_Loss) else np.nan
     target = float(row.Typical_Move_Price) if pd.notna(row.Typical_Move_Price) else np.nan
 
+    lt_pct = LIVE_TARGET_PCT.get(source or "")
+    live_tgt = (entry_open * (1 + lt_pct / 100)
+                if lt_pct is not None and np.isfinite(entry_open) and entry_open > 0 else np.nan)
+    now_state = getattr(row, "Now_State", None)
+
     out: list[dict[str, Any]] = []
     for horizon in HORIZONS:
         window = slice(e, e + horizon)
         w_close, w_high, w_low = close[window], high[window], low[window]
         if len(w_close) < horizon:
             continue
+        lt_idx = np.where(w_high >= live_tgt)[0] if np.isfinite(live_tgt) else np.array([])
+        race = None
+        if np.isfinite(entry_open) and entry_open > 0:
+            race = "none"
+            for hi_k, lo_k in zip(w_high, w_low):
+                if lo_k <= entry_open * (1 - RACE_PCT / 100):
+                    race = "down"; break
+                if hi_k >= entry_open * (1 + RACE_PCT / 100):
+                    race = "up"; break
 
         stop_idx = np.where(w_low <= stop)[0] if np.isfinite(stop) else np.array([])
         tgt_idx = np.where(w_high >= target)[0] if np.isfinite(target) else np.array([])
@@ -461,6 +526,11 @@ def evaluate_signal(row: Any, frame: pd.DataFrame,
             "Day1": _b(getattr(row, "Day1", None)),
             "Gauge_Pct": _f(getattr(row, "Gauge_Pct", None)),
             **plan,
+            "Now_State": now_state if isinstance(now_state, str) else None,
+            "Live_Target_Pct": lt_pct,
+            "Live_Target_Hit": bool(len(lt_idx)) if np.isfinite(live_tgt) else None,
+            "Sessions_To_Live_Target": int(lt_idx[0]) + 1 if len(lt_idx) else None,
+            "Race": race,
         })
     return out
 
@@ -476,7 +546,10 @@ def _pct(price: float, entry: float, cost_pct: float) -> Optional[float]:
 
 
 def backfill(project: str, dataset: str, table: str, config: S.ScannerConfig,
-             limit: int = 0, dry_run: bool = False) -> int:
+             limit: int = 0, dry_run: bool = False, regrade_since: Optional[dt.date] = None) -> int:
+    """Grade what is ready. regrade_since: rows already stored for this table's signals
+    from that date on are written again (the old ones deleted first, only for the
+    signals re-graded this run), to fill columns added after they were graded."""
     client = bigquery.Client(project=project)
     signals = load_pending_signals(client, project, dataset, table, limit)
     if signals.empty:
@@ -514,6 +587,8 @@ def backfill(project: str, dataset: str, table: str, config: S.ScannerConfig,
             continue
         def is_done(r: dict[str, Any]) -> bool:
             k = (r["Ticker"], r["Bar_Date"], r["Horizon_Days"])
+            if regrade_since is not None and r["Bar_Date"] >= regrade_since:
+                return False
             return (table, *k) in done or (table != "form_signals" and (None, *k) in done)
         fresh = [r for r in produced if not is_done(r)]
         duplicate += len(produced) - len(fresh)
@@ -547,6 +622,17 @@ def backfill(project: str, dataset: str, table: str, config: S.ScannerConfig,
         client.create_table(bigquery.Table(ref, schema=OUTCOME_SCHEMA))
         print(f"created {ref}")
 
+    if regrade_since is not None:
+        keys = sorted({f"{r['Ticker']}|{r['Bar_Date']}" for r in rows if r["Bar_Date"] >= regrade_since})
+        if keys:
+            client.query(
+                f"DELETE FROM `{ref}` WHERE Source = @t AND Bar_Date >= @d "
+                f"AND CONCAT(Ticker, '|', CAST(Bar_Date AS STRING)) IN UNNEST(@k)",
+                job_config=bigquery.QueryJobConfig(query_parameters=[
+                    bigquery.ScalarQueryParameter("t", "STRING", table),
+                    bigquery.ScalarQueryParameter("d", "DATE", regrade_since),
+                    bigquery.ArrayQueryParameter("k", "STRING", keys)])).result()
+            print(f"regrade: old rows of {len(keys)} signals from {regrade_since} deleted")
     client.load_table_from_dataframe(
         out, ref,
         job_config=bigquery.LoadJobConfig(
@@ -642,12 +728,52 @@ def report(project: str, dataset: str, horizon: int = 15) -> None:
     print()
 
 
+def grades(project: str, dataset: str, since: dt.date, horizon: int = 10) -> pd.DataFrame:
+    """The review's table from the stored rows: each list's BUY names (MOVING: Now_State
+    MOVING and Action BUY; DROPS on any day, split by the gauge), the first day of each
+    listing run only, graded at `horizon` sessions from the open bought at."""
+    client = bigquery.Client(project=project)
+    rows = client.query(
+        f"SELECT Source, Ticker, Bar_Date, Action, Now_State, Gauge_Pct, Live_Target_Hit, Race "
+        f"FROM `{project}.{dataset}.{OUTCOME_TABLE_ID}` "
+        f"WHERE Horizon_Days = @h AND Bar_Date >= @d AND Race IS NOT NULL",
+        job_config=bigquery.QueryJobConfig(query_parameters=[
+            bigquery.ScalarQueryParameter("h", "INT64", horizon),
+            bigquery.ScalarQueryParameter("d", "DATE", since)])).result()
+    df = pd.DataFrame([dict(r.items()) for r in rows])
+    if df.empty:
+        print(f"no {horizon}-session rows since {since}")
+        return df
+    df["Bar_Date"] = pd.to_datetime(df.Bar_Date)
+    df = df.sort_values(["Source", "Ticker", "Bar_Date"])
+    gap = df.groupby(["Source", "Ticker"]).Bar_Date.diff().dt.days
+    df = df[gap.isna() | (gap > 4)]                    # first day of each run on the list
+    buy = df.Gauge_Pct.fillna(0) >= 50
+    lists = {
+        "DROPS, BUY day": (df.Source == "drop_signals") & buy,
+        "DROPS, WATCH day": (df.Source == "drop_signals") & ~buy,
+        "FORM": (df.Source == "form_signals") & buy,
+        "SWINGS": (df.Source == "swings") & buy,
+        "MOVING (BUY)": (df.Source == "momentum") & buy & df.Now_State.eq("MOVING") & df.Action.eq("BUY"),
+    }
+    out = []
+    for name, m in lists.items():
+        d = df[m]
+        out.append({"List": name, "Names": len(d),
+                    "Target touched": f"{int(d.Live_Target_Hit.sum())} ({d.Live_Target_Hit.mean():.0%})" if len(d) else "-",
+                    "+5% first / -5% first": f"{int(d.Race.eq('up').sum())} / {int(d.Race.eq('down').sum())}"})
+    t = pd.DataFrame(out)
+    print(f"Grades at {horizon} sessions, signals from {since} (first day of each run; entry at the open):")
+    print(t.to_string(index=False))
+    return t
+
+
 # Both scanners' tables. The grader must cover BOTH or the freeze produces
 # nothing for one of them: swings.py and momentum.py write to separate tables
 # since the 2026-09-23 split, and S.DEFAULT_BQ_TABLE_ID is now only the swing
 # one. Grading just that would leave momentum -- the scanner with the evidence
 # behind it -- completely unmeasured.
-GRADED_TABLES = ("swings", "momentum", "form_signals")   # form added 2026-10-28
+GRADED_TABLES = ("swings", "momentum", "form_signals", "drop_signals")   # form 2026-10-28, drops 2026-12-17
 
 
 def main(request: Any = None) -> Optional[tuple[str, int]]:
@@ -670,10 +796,12 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
         dataset = body.get("dataset_id", "data_options")
         tables = body.get("tables") or list(GRADED_TABLES)
         config = S.ScannerConfig()
+        rs = body.get("regrade_since")
+        regrade = dt.date.fromisoformat(rs) if rs else None
         graded = []
         for t in tables:
             try:
-                backfill(project, dataset, t, config, int(body.get("limit", 0)), False)
+                backfill(project, dataset, t, config, int(body.get("limit", 0)), False, regrade)
                 graded.append(t)
             except Exception as exc:
                 LOGGER.warning("Forward test failed for table %s: %s", t, exc)
@@ -683,6 +811,10 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
                                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--backfill", action="store_true", help="evaluate signals whose window has completed")
     p.add_argument("--report", action="store_true", help="analyse stored outcomes")
+    p.add_argument("--grades", default=None, metavar="YYYY-MM-DD",
+                   help="print the review's grades for signals from this date (10 sessions)")
+    p.add_argument("--regrade-since", default=None, metavar="YYYY-MM-DD",
+                   help="with --backfill: rewrite stored rows of signals from this date on")
     p.add_argument("--horizon", type=int, default=15, help="horizon to report on (default 15)")
     p.add_argument("--limit", type=int, default=0, help="cap signals evaluated (testing)")
     p.add_argument("--dry-run", action="store_true", help="compute but do not write")
@@ -692,8 +824,8 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
                    help=f"single table to grade; default grades all of {GRADED_TABLES}")
     args = p.parse_args()
 
-    if not (args.backfill or args.report):
-        p.error("nothing to do -- pass --backfill and/or --report")
+    if not (args.backfill or args.report or args.grades):
+        p.error("nothing to do -- pass --backfill, --report and/or --grades")
 
     project = S._resolve_project_id(args.project_id)
     config = S.ScannerConfig()
@@ -701,7 +833,10 @@ def main(request: Any = None) -> Optional[tuple[str, int]]:
     if args.backfill:
         for table in ([args.table_id] if args.table_id else list(GRADED_TABLES)):
             print(f"--- grading {table} ---")
-            backfill(project, args.dataset_id, table, config, args.limit, args.dry_run)
+            backfill(project, args.dataset_id, table, config, args.limit, args.dry_run,
+                     dt.date.fromisoformat(args.regrade_since) if args.regrade_since else None)
+    if args.grades:
+        grades(project, args.dataset_id, dt.date.fromisoformat(args.grades))
     if args.report:
         report(project, args.dataset_id, args.horizon)
 

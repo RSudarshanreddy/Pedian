@@ -23,8 +23,12 @@ before changing code.
 
 ### "orders" (evening, after the 18:30 and 19:05 IST runs)
 
-1. **Gauge:** `MAX(Market_Breadth_Pct)` from `momentum` for the day. **50 or above = BUY day.**
-   Below 50 = no buys.
+1. **Gauge:** `MAX(Market_Breadth_Pct)` from `momentum` for the day, and its **direction**: the
+   same value 5 sessions earlier (the 6th latest `Bar_Date`). **50 or above = BUY day.** Which
+   lists buy (owner, 17 Dec, from five-year tests; the 18:30 and 19:00 messages say the same):
+   - FORM and MOVING: BUY days.
+   - SWINGS: BUY days with the gauge **below** its value 5 sessions earlier.
+   - DROPS: BUY days, and WATCH days with the gauge below its value 5 sessions earlier.
 2. **Lists** for the day (`prices_to` / `Bar_Date` = today):
    - DROPS: `drop_signals`, biggest fall first (`change_pct` ascending). `event_checked = TRUE`
      means the board-meeting check ran and passed.
@@ -34,9 +38,22 @@ before changing code.
    - MOVING: `momentum`, `Now_State = 'MOVING' AND Action = 'BUY'` (never WATCH), by `Score`.
 3. **Cash:** Kite `live_balance`. Money from a stock sold the day after it was bought arrives the
    next morning, not the same evening.
-4. **Picks:** go in rounds, **DROPS → SWINGS → FORM → MOVING**. Take the first name from each
-   list, skipping stocks already held. A second name from any list comes only in round 2.
-   Put all free cash into slots of about ₹37–46k each, never over ₹50k per stock.
+   - **Step-down (owner, 17 Dec, with the decision to grow the pot):** pot = Kite cash + the plan's
+     open positions at the day's close. Keep its highest evening value in the doc's "Decisions,
+     17 Dec 2026" list. 5% or more below that peak = no new buys until we review together.
+4. **Picks:** go in rounds, **DROPS → SWINGS → FORM → MOVING** (only the lists step 1 allows today). Take
+   the first name from each list, skipping stocks already held. A second name from any list comes only in round 2.
+   Put all free cash into slots of about ₹37–46k each, one slot per stock on the first buy.
+   - **SWINGS at half a slot (owner, 17 Dec):** the first buy is about ₹20–23k a name until the
+     January review, held once 10 SWINGS names have a full 10-session window.
+   - **Averaging (owner, 17 Dec; passed the five-year test for SWINGS and MOVING only):** if a SWINGS
+     or MOVING position closes its fill day below the fill without touching its target, place one
+     more AMO for the next open, before any new pick: SWINGS the second half slot, MOVING a second
+     equal slot. Limits as in step 5. Once per position; never for DROPS or FORM; the step-down stops
+     it like any buy. The owner lifted the ₹50k-per-stock cap for this ("the cap was for discipline").
+   - **Lower-band skip (owner, 17 Dec):** skip a pick whose signal day closed locked at its lower
+     band: close within 0.05% of the day's low, and the day's fall within 0.3 points of 5%, 10% or
+     20%. One Kite quote for all picks shows it. Take the next name from that list and note the skip.
 5. **AMO limits (CNC, LIMIT):**
    - DROPS, FORM, SWINGS: previous close × 1.007, rounded down to ₹0.05.
    - MOVING: the previous close.
@@ -50,6 +67,8 @@ before changing code.
 1. Check the fills in Kite. Work out the GTTs from the **actual** fill price:
    - Trigger = fill × target, **rounded up to a whole rupee**.
    - Sell limit about 0.3–0.4% below the trigger, as a whole rupee.
+   After an averaging buy fills, replace the position's GTTs from the **average** price (it stands
+   in for "fill" everywhere below, including the 20-session floor).
 2. **Exit targets:**
    - DROPS and FORM: +3%.
    - SWINGS: half at +3%, half at the old high.

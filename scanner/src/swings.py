@@ -1537,6 +1537,7 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
     attempted = 0
     empty_frames = 0
     gauge_votes = gauge_up = 0      # the market gauge, over every current ticker
+    gauge_votes5 = gauge_up5 = 0    # ... and the same gauge 5 sessions earlier (its direction)
 
     calendar = (
         market_session_calendar(yf, tickers, config) if config.require_current_bar else None
@@ -1588,6 +1589,11 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
                     if vote is not None:
                         gauge_votes += 1
                         gauge_up += vote
+                    vote5 = market_gauge_vote(frame.iloc[:-GAUGE_DIRECTION_SESSIONS], config) \
+                        if len(frame) > GAUGE_DIRECTION_SESSIONS else None
+                    if vote5 is not None:
+                        gauge_votes5 += 1
+                        gauge_up5 += vote5
                     candidate = scan_ticker_data(ticker, frame, config, run_date,
                                                  run_timestamp, bar_is_partial)
                     if candidate:
@@ -1676,17 +1682,21 @@ def scan_tickers(tickers: list[str], config: ScannerConfig, run_date: str, run_t
         )
 
     breadth = round(gauge_up / gauge_votes * 100, 1) if gauge_votes else float("nan")
+    breadth5 = round(gauge_up5 / gauge_votes5 * 100, 1) if gauge_votes5 else float("nan")
     print(f"Market gauge: {gauge_up}/{gauge_votes} stocks in range above their "
           f"{config.market_ma_sessions}-day average = {breadth}% "
-          f"({'WITH' if breadth >= config.market_breadth_min_pct else 'AGAINST'} movers)")
+          f"({'WITH' if breadth >= config.market_breadth_min_pct else 'AGAINST'} movers); "
+          f"{GAUGE_DIRECTION_SESSIONS} sessions earlier {breadth5}%")
     if not results:
         empty = pd.DataFrame()
         empty.attrs["Market_Breadth_Pct"] = breadth      # for the "no names today" message
+        empty.attrs["Market_Breadth_5_Back"] = breadth5
         return empty, failures, 0
 
     df = pd.DataFrame(results)
     # The same value on every row of the run: it describes the market, not the stock.
     df["Market_Breadth_Pct"] = breadth
+    df["Market_Breadth_5_Back"] = breadth5
     # Ranked by Bounce_Median -- this stock's own history of recovering from a
     # dip -- NOT by Expected_Move, Score or Action.
     #
@@ -1759,6 +1769,7 @@ BQ_SCHEMA = [
     bigquery.SchemaField("Plan_Hold_Sessions", "INT64"),
     bigquery.SchemaField("Plan_Sell_By", "DATE"),
     bigquery.SchemaField("Market_Breadth_Pct", "FLOAT64"),
+    bigquery.SchemaField("Market_Breadth_5_Back", "FLOAT64"),   # the gauge 5 sessions earlier (2026-12-17)
     bigquery.SchemaField("Day1", "BOOL"),        # first day on the list
     bigquery.SchemaField("Listed_Days", "INT64"),  # run days in a row on the list (listed_days)
 ]
@@ -2078,15 +2089,31 @@ def send_digest(candidates: pd.DataFrame, run_date: str, config: ScannerConfig) 
         print("Use --no-telegram to suppress this.")
 
 
-def day_state(breadth: float, config: ScannerConfig) -> tuple[str, bool]:
-    """The message's header state from the market gauge, and whether it is a BUY day."""
+# SWINGS buys only while the gauge FALLS (owner, 2026-12-17, from the 16 Dec review):
+# over five years of BUY-day picks, a gauge below its value 5 sessions earlier gave
+# +0.248 / +0.139 a session held and +25.8 / +17.0 race points (+5% first minus -5%
+# first), halves to / from June 2024; a rising gauge +0.102 / -0.049 and +14.9 / -8.2.
+# A dip-buyer works while the market itself dips. Live, PRINCEPIPE, ENTERO and TANLA
+# came on a rising gauge (2-11 Dec) and are the worst open trades.
+GAUGE_DIRECTION_SESSIONS = 5
+
+
+def day_state(breadth: float, config: ScannerConfig, breadth5: float = float("nan")) -> tuple[str, bool]:
+    """The message's header state from the market gauge and its direction, and whether
+    it is a BUY day for SWINGS: gauge at least market_breadth_min_pct AND below its value
+    GAUGE_DIRECTION_SESSIONS sessions earlier."""
     if not np.isfinite(breadth):
         # Fails CLOSED, like form.py: the gauge is the layer that protects the
         # owner, so "unknown" must never read as a buy.
         return "WATCH ONLY (market gauge unavailable), no buys", False
-    if breadth >= config.market_breadth_min_pct:
-        return f"BUY DAY (market {breadth:.0f}%)", True
-    return f"WATCH ONLY (market {breadth:.0f}%), no buys", False
+    if breadth < config.market_breadth_min_pct:
+        return f"WATCH ONLY (market {breadth:.0f}%), no buys", False
+    if not np.isfinite(breadth5):
+        return f"WATCH ONLY (market {breadth:.0f}%, its direction unknown), no buys", False
+    if breadth >= breadth5:
+        return (f"WATCH ONLY (market {breadth:.0f}%, up from {breadth5:.0f}% "
+                f"{GAUGE_DIRECTION_SESSIONS} sessions ago), no buys: SWINGS buys while the gauge falls"), False
+    return f"BUY DAY (market {breadth:.0f}%, down from {breadth5:.0f}% {GAUGE_DIRECTION_SESSIONS} sessions ago)", True
 
 
 def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
@@ -2118,7 +2145,8 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     """
     now_ist = dt.datetime.now(dt.timezone.utc) + IST_OFFSET
     if candidates.empty:
-        state, _ = day_state(candidates.attrs.get("Market_Breadth_Pct", float("nan")), config)
+        state, _ = day_state(candidates.attrs.get("Market_Breadth_Pct", float("nan")), config,
+                             candidates.attrs.get("Market_Breadth_5_Back", float("nan")))
         return (f"SWINGS | {now_ist:%d %b} | {state}\n"
                 f"No names today: no stock is {config.min_dip_pct:.0f}%+ below its 20-session high "
                 f"while still above its {config.trend_ma_period}-day average. Normal in a strong rally.\n"
@@ -2130,7 +2158,9 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
     mixed = "" if bars.nunique() == 1 else f", some older (from {bars.min():%d %b})"
 
     state, buy = day_state(float(candidates["Market_Breadth_Pct"].iloc[0])
-                           if "Market_Breadth_Pct" in candidates else float("nan"), config)
+                           if "Market_Breadth_Pct" in candidates else float("nan"), config,
+                           float(candidates["Market_Breadth_5_Back"].iloc[0])
+                           if "Market_Breadth_5_Back" in candidates else float("nan"))
     ranked = candidates      # already in Bounce_Median order (scan_tickers)
     shown = ranked.head(LIST_SHOWN)
     dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
