@@ -74,6 +74,8 @@ BQ_SCHEMA = (("run_date", "DATE"), ("run_timestamp", "TIMESTAMP"), ("prices_to",
 DROP_BAND = (-10.0, -7.0)            # the day's fall, %: more than 7, less than 10
 DROP_MAX_VOLX = 3.0                  # the day's volume under 3x its prior 20-day average
 DROP_MIN_PRICE = 250.0               # the scanners' universe: previous close > 250, >= MIN_TRADED_CR
+FORM_EXIT_PCT = 4.0                  # live FORM exit, % above the fill (owner, 17 Dec 2026; fills from 18 Dec)
+FORM_FLOOR_SESSIONS = 20             # then the GTT drops to fill +0.5% (never sold at a loss)
 DROP_TARGET = 0.03                   # paper GTT at +3% ...
 DROP_DAYS = 5                        # ... on any of the next 5 sessions, else sell at the 5th close
 DROP_COST = 0.25                     # round trip, % -- as in the test
@@ -346,12 +348,6 @@ def expected_session() -> dt.date | None:
     return rows[0].d if rows and rows[0].d else None
 
 
-def sell_by(prices_to: dt.date) -> dt.date:
-    """HOLD_SESSIONS weekdays after the last close used. NSE holidays are not known here,
-    so around a holiday this lands a session early, never late."""
-    return np.busday_offset(np.datetime64(prices_to, "D"), HOLD_SESSIONS, roll="forward").astype(dt.date)
-
-
 def day_state(gauge: tuple[float, dt.date] | None, prices_to: dt.date, late: bool) -> tuple[bool, str]:
     """Whether the day is a BUY day, and the header's words for it -- shared by FORM and DROPS."""
     age = (dt.datetime.now(IST).date() - gauge[1]).days if gauge is not None else None
@@ -417,14 +413,14 @@ def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: 
         # 09:20 or any later time did 0.26-0.40 a trade worse than at the opening
         # (pre-open) price, on all four halves. Hence the list goes out before the open:
         # 08:45 from 28 Oct, the evening before (19:00) since 12 Nov 2026.
-        # The gap rule (outside review, 2026-10-28): a stock that opens at or above
-        # its peak has no upside left (the GTT would fire at once), and one that
-        # opens at or below halfway has already broken its setup. Rare -- 3 of 250
-        # gauge-ON trades -- so it changes the average by +0.02, but it stops a
-        # pointless or broken trade at no cost.
-        lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. Sell at the GTT, "
-                     f"on a close below the exit, or on {sell_by(prices_to):%d %b}.")
-        lines.append("Skip a stock if its pre-open price is above its GTT or below its exit.")
+        # Exit since 18 Dec 2026 fills (owner, 17 Dec): GTT at the fill +4%, no stop; never
+        # sold at a loss, the GTT drops to fill +0.5% after 20 sessions (CLAUDE.md "filled").
+        # The old plan (GTT at the leg's peak, exit on a close below halfway, sell by
+        # 10 sessions) and its gap rule went with it; the AMO limit (close +0.7%) keeps a
+        # gap-up from filling.
+        lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. No stop: GTT at "
+                     f"your fill +{FORM_EXIT_PCT:g}% (about the level on each line); after "
+                     f"{FORM_FLOOR_SESSIONS} sessions lower it to fill +0.5%.")
     lines += notes
     lines.append(f"Prices: close of {prices_to:%d %b}" + (" (Yahoo)" if source == "yahoo" else "")
                  + f" | run {dt.datetime.now(IST):%H:%M} IST")
@@ -435,7 +431,7 @@ def names_only(s: pd.DataFrame, gauge: tuple[float, dt.date] | None, prices_to: 
     for sym, r in s.iterrows():
         line = f"{sym} {float(r.price):,.0f}"
         if buy:
-            line += f" -> GTT {r.peak:,.0f} | exit below {r.halfway:,.0f}"
+            line += f" -> GTT ~{float(r.price) * (1 + FORM_EXIT_PCT / 100):,.0f}"
         k = r.get("listed_days")
         if k is not None and pd.notna(k):
             line += " (new)" if int(k) == 1 else f" (day {int(k)})"
