@@ -7,8 +7,9 @@ before changing code.
 
 ## Standing rules
 
-- **Git:** `master` is frozen and protected. Work only on `feature/restructure-project`. Commit or
-  push only when the owner asks.
+- **Git:** `master` is frozen and protected. `feature/restructure-project` is frozen too, as the
+  16 Dec scanner (tag `scanner-16dec-2026`, owner, 19 Dec). New fixes go only on
+  `feature/fixes-after-16dec`. Commit or push only when the owner asks.
 - **No new files** in the repo (owner, 27 Oct 2026). Put new logic in the file that uses it.
   Throwaway analysis scripts go in the session scratchpad. This CLAUDE.md is the one agreed exception.
 - **Scanner rules are frozen until the 16 Jan 2027 review** (owner, 17 Dec, after the 16 Dec review

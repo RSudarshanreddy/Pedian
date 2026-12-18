@@ -171,9 +171,22 @@ OUTCOME_SCHEMA = [
     bigquery.SchemaField("Race", "STRING"),
 ]
 
-# Each list's live target, % above the price bought at (CLAUDE.md "filled": DROPS and
-# FORM +3%, SWINGS +3% on its first half, MOVING +5%).
+# Each list's live target, % above the price bought at (CLAUDE.md "filled"): DROPS +3%,
+# MOVING +5%; FORM +3% and SWINGS +3% (first half) for buys before the dates below.
 LIVE_TARGET_PCT = {"drop_signals": 3.0, "form_signals": 3.0, "swings": 3.0, "momentum": 5.0}
+# Later targets, by the first entry session they apply to (owner, 17 Dec 2026):
+# SWINGS sells the whole position at +6% for buys from 17 Dec; FORM at +4% for fills from 18 Dec.
+LIVE_TARGET_FROM = {"swings": (dt.date(2026, 12, 17), 6.0), "form_signals": (dt.date(2026, 12, 18), 4.0)}
+
+
+def live_target_pct(source: Optional[str], entry_day: dt.date) -> Optional[float]:
+    """The list's live target for a buy at entry_day's open."""
+    later = LIVE_TARGET_FROM.get(source or "")
+    if later is not None and entry_day >= later[0]:
+        return later[1]
+    return LIVE_TARGET_PCT.get(source or "")
+
+
 RACE_PCT = 5.0
 
 FORM_HOLD_SESSIONS = 10      # form.py's HOLD_SESSIONS
@@ -466,7 +479,7 @@ def evaluate_signal(row: Any, frame: pd.DataFrame,
     stop = float(row.Stop_Loss) if pd.notna(row.Stop_Loss) else np.nan
     target = float(row.Typical_Move_Price) if pd.notna(row.Typical_Move_Price) else np.nan
 
-    lt_pct = LIVE_TARGET_PCT.get(source or "")
+    lt_pct = live_target_pct(source, dates[e])
     live_tgt = (entry_open * (1 + lt_pct / 100)
                 if lt_pct is not None and np.isfinite(entry_open) and entry_open > 0 else np.nan)
     now_state = getattr(row, "Now_State", None)

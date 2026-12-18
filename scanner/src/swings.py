@@ -2096,6 +2096,8 @@ def send_digest(candidates: pd.DataFrame, run_date: str, config: ScannerConfig) 
 # A dip-buyer works while the market itself dips. Live, PRINCEPIPE, ENTERO and TANLA
 # came on a rising gauge (2-11 Dec) and are the worst open trades.
 GAUGE_DIRECTION_SESSIONS = 5
+SWINGS_EXIT_PCT = 6.0          # live exit, % above the fill (owner, 17 Dec 2026)
+SWINGS_FLOOR_SESSIONS = 20     # then the GTT drops to fill +0.5% (never sold at a loss)
 
 
 def day_state(breadth: float, config: ScannerConfig, breadth5: float = float("nan")) -> tuple[str, bool]:
@@ -2163,28 +2165,25 @@ def format_telegram_digest(candidates: pd.DataFrame, run_date: str,
                            if "Market_Breadth_5_Back" in candidates else float("nan"))
     ranked = candidates      # already in Bounce_Median order (scan_tickers)
     shown = ranked.head(LIST_SHOWN)
-    dates = sorted({pd.Timestamp(d).date() for d in shown.get("Plan_Sell_By", pd.Series(dtype=object)).dropna()})
     lines = [f"SWINGS | {bar:%d %b} | {state}"]
     if buy:
         # ICICI 5-minute bars, 2026-10-28, signal on the day's close: swing names
         # bought at the next open did best; 10:00 was -0.2 (mixed), 12:00, 14:30
         # or the close 0.4-0.5 a trade worse, on all four halves.
-        exit_ = (f"or on {dates[0]:%d %b} if it hasn't hit." if len(dates) == 1 else
-                 "or on the date on each line." if dates else f"or after {config.swing_hold_sessions} sessions.")
+        # Exit since 17 Dec 2026 (owner): the whole position at +6% from the fill; never
+        # sold at a loss, the GTT drops to fill +0.5% after 20 sessions (CLAUDE.md "filled").
+        exit_ = (f"No stop: GTT at your fill +{SWINGS_EXIT_PCT:g}% (about the level on each line); "
+                 f"after {SWINGS_FLOOR_SESSIONS} sessions lower it to fill +0.5%.")
         if in_session:
-            lines.append(f"Buy now, same amount each. No stop: sell at the GTT (the old high), {exit_}")
+            lines.append(f"Buy now, same amount each. {exit_}")
         else:
-            lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. "
-                         f"No stop: sell at the GTT (the old high), {exit_}")
-            lines.append("Skip a stock if its pre-open price is already above its GTT.")
+            lines.append(f"Buy at the next open (9:00-9:08 pre-open), same amount each. {exit_}")
     lines.append(f"Prices: {when}{mixed} | run {now_ist:%H:%M} IST")
     lines.append("")
     for _, r in shown.iterrows():
         line = f"{str(r['Ticker']).replace('.NS', '')} {r['Price']:,.0f}"
         if buy:
-            line += f" -> GTT {r['Plan_Target']:,.0f}"
-            if len(dates) > 1 and pd.notna(r.get("Plan_Sell_By")):
-                line += f", sell {pd.Timestamp(r['Plan_Sell_By']):%d %b}"
+            line += f" -> GTT ~{r['Price'] * (1 + SWINGS_EXIT_PCT / 100):,.0f}"
         lines.append(line + day_tag(r.get("Listed_Days")))
     lines.append("")
     lines.append(f"{len(shown)} of {len(ranked)} names, best bounce history first (the order is not a forecast).")
