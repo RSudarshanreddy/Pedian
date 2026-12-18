@@ -34,7 +34,7 @@ before changing code.
    - DROPS: `drop_signals`, biggest fall first (`change_pct` ascending). `event_checked = TRUE`
      means the board-meeting check ran and passed.
    - SWINGS: `swings`. Every row is a buy (`Action` is always BUY; the `Reason` text is a legacy
-     label). The exit uses `Plan_Target` (the old high).
+     label). The exit is +6% (step "filled" 2); `Plan_Target` (the old high) is no longer used.
    - FORM: `form_signals`, `status = 'READY'`, by `position`.
    - MOVING: `momentum`, `Now_State = 'MOVING' AND Action = 'BUY'` (never WATCH), by `Score`.
 3. **Cash:** Kite `live_balance`. Money from a stock sold the day after it was bought arrives the
@@ -71,8 +71,15 @@ before changing code.
    After an averaging buy fills, replace the position's GTTs from the **average** price (it stands
    in for "fill" everywhere below, including the 20-session floor).
 2. **Exit targets:**
-   - DROPS and FORM: +3%.
-   - SWINGS: half at +3%, half at the old high.
+   - DROPS: +3%.
+   - FORM: +4% (owner, 17 Dec: "we had seen an edge"), for fills from 18 Dec; open FORM positions
+     keep their GTTs. Five years: more per trade every year but 2022; per session better in 2023 and
+     2025, worse in 2022, 2024 and 2026 (+0.124 against +0.133); live 30 Nov–17 Dec +0.33 against
+     +0.29. **Pass mark, 16 Jan:** on FORM buys 18 Dec–15 Jan, +4% must earn at least as much per
+     session as +3% would have on the same buys (open trades at the 16 Jan close); if not, back to +3%.
+   - SWINGS: +6%, the whole position (owner, 17 Dec; five-year test, per session +0.230 / +0.124
+     against +0.201 / +0.123 for half at +3% and half at the old high, worst month −57 against −83).
+     Positions bought before 17 Dec keep the GTTs they have.
    - MOVING: +5%.
 3. The owner places the GTTs by about 9:20 and then leaves them alone until 15:30. Any change idea
    waits for the evening. Check the GTTs in Kite and log the placement times.
